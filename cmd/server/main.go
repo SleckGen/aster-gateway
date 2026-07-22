@@ -3,48 +3,78 @@ package main
 import (
 	"context"
 	"errors"
+	"fmt"
 	"log/slog"
 	"net/http"
 	"os"
 	"os/signal"
 	"syscall"
-	"time"
 
 	"aster-gateway/internal/app"
-)
-
-const (
-	defaultHTTPAddr = "127.0.0.1:8080"
-	shutdownTimeout = 10 * time.Second
+	"aster-gateway/internal/config"
+	"aster-gateway/internal/logging"
+	"aster-gateway/internal/storage/sqlstore"
 )
 
 func main() {
-	logger := slog.New(slog.NewJSONHandler(os.Stdout, nil))
-	if err := run(logger); err != nil {
+	cfg, err := config.FromEnv()
+	if err != nil {
+		slog.Error("configuration rejected", "error", err)
+		os.Exit(1)
+	}
+
+	logger, err := logging.New(os.Stdout, cfg.Logging.Level)
+	if err != nil {
+		slog.Error("logger configuration rejected", "error", err)
+		os.Exit(1)
+	}
+
+	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
+	defer stop()
+	if err := run(ctx, cfg, logger); err != nil {
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
-func run(logger *slog.Logger) error {
-	addr := envOrDefault("HTTP_ADDR", defaultHTTPAddr)
-	version := envOrDefault("APP_VERSION", "dev")
+func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	store, err := sqlstore.Open(ctx, sqlstore.Options{
+		Driver:       cfg.Database.Driver,
+		DSN:          cfg.Database.DSN,
+		MaxOpenConns: cfg.Database.MaxOpenConns,
+		MaxIdleConns: cfg.Database.MaxIdleConns,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize persistence: %w", err)
+	}
+	defer func() {
+		if err := store.Close(); err != nil {
+			logger.Error("database close failed", "error", err)
+		}
+	}()
+	logger.Info("database connected", "driver", cfg.Database.Driver)
+
+	if err := store.Migrate(ctx); err != nil {
+		return fmt.Errorf("migrate persistence: %w", err)
+	}
+	logger.Info("database migrations complete")
 
 	server := &http.Server{
-		Addr:              addr,
-		Handler:           app.NewHandler(app.Info{Service: "aster-gateway", Version: version}),
-		ReadHeaderTimeout: 5 * time.Second,
-		ReadTimeout:       30 * time.Second,
-		WriteTimeout:      30 * time.Second,
-		IdleTimeout:       90 * time.Second,
+		Addr: cfg.HTTP.Addr,
+		Handler: app.NewHandler(app.Dependencies{
+			Info:      app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
+			Logger:    logger,
+			Readiness: store,
+		}),
+		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
+		ReadTimeout:       cfg.HTTP.ReadTimeout,
+		WriteTimeout:      cfg.HTTP.WriteTimeout,
+		IdleTimeout:       cfg.HTTP.IdleTimeout,
 	}
-
-	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
-	defer stop()
 
 	serveErr := make(chan error, 1)
 	go func() {
-		logger.Info("http server listening", "address", addr, "version", version)
+		logger.Info("http server listening", "address", cfg.HTTP.Addr, "environment", cfg.App.Env, "version", cfg.App.Version)
 		serveErr <- server.ListenAndServe()
 	}()
 
@@ -53,19 +83,18 @@ func run(logger *slog.Logger) error {
 		if errors.Is(err, http.ErrServerClosed) {
 			return nil
 		}
-		return err
+		return fmt.Errorf("serve HTTP: %w", err)
 	case <-ctx.Done():
 		logger.Info("shutdown requested")
 	}
 
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), shutdownTimeout)
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 	defer cancel()
-	return server.Shutdown(shutdownCtx)
-}
-
-func envOrDefault(key, fallback string) string {
-	if value := os.Getenv(key); value != "" {
-		return value
+	if err := server.Shutdown(shutdownCtx); err != nil {
+		return fmt.Errorf("shutdown HTTP server: %w", err)
 	}
-	return fallback
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		return fmt.Errorf("serve HTTP during shutdown: %w", err)
+	}
+	return nil
 }

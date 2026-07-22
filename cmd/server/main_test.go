@@ -1,14 +1,25 @@
 package main
 
-import "testing"
+import (
+	"context"
+	"io"
+	"log/slog"
+	"strings"
+	"testing"
 
-func TestEnvOrDefault(t *testing.T) {
-	t.Setenv("ASTER_GATEWAY_TEST_VALUE", "configured")
+	"aster-gateway/internal/config"
+)
 
-	if got := envOrDefault("ASTER_GATEWAY_TEST_VALUE", "fallback"); got != "configured" {
-		t.Fatalf("envOrDefault() = %q, want configured", got)
+func TestRunRejectsPersistenceInitializationFailure(t *testing.T) {
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("config.Load() error = %v", err)
 	}
-	if got := envOrDefault("ASTER_GATEWAY_MISSING_VALUE", "fallback"); got != "fallback" {
-		t.Fatalf("envOrDefault() = %q, want fallback", got)
+	cfg.Database.Driver = "missing"
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+
+	err = run(context.Background(), cfg, logger)
+	if err == nil || !strings.Contains(err.Error(), "initialize persistence") {
+		t.Fatalf("run() error = %v", err)
 	}
 }

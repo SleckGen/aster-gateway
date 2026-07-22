@@ -1,8 +1,13 @@
 package app
 
 import (
-	"encoding/json"
+	"context"
+	"io"
+	"log/slog"
 	"net/http"
+
+	"aster-gateway/internal/apierror"
+	"aster-gateway/internal/httpx"
 )
 
 // Info contains public build information returned by operational endpoints.
@@ -11,40 +16,68 @@ type Info struct {
 	Version string
 }
 
+type Readiness interface {
+	Ping(context.Context) error
+}
+
+type Dependencies struct {
+	Info      Info
+	Logger    *slog.Logger
+	Readiness Readiness
+}
+
 type healthResponse struct {
 	Status  string `json:"status"`
 	Service string `json:"service"`
 	Version string `json:"version"`
 }
 
-type errorResponse struct {
-	Error string `json:"error"`
+type readinessResponse struct {
+	Status string `json:"status"`
 }
 
 // NewHandler builds the application's public HTTP surface.
-func NewHandler(info Info) http.Handler {
+func NewHandler(dependencies Dependencies) http.Handler {
+	logger := dependencies.Logger
+	if logger == nil {
+		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
+	}
+
 	mux := http.NewServeMux()
-	mux.HandleFunc("/healthz", func(w http.ResponseWriter, r *http.Request) {
-		if r.Method != http.MethodGet {
-			w.Header().Set("Allow", http.MethodGet)
-			writeJSON(w, http.StatusMethodNotAllowed, errorResponse{Error: "method not allowed"})
+	mux.HandleFunc("/healthz", method(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
+		httpx.WriteJSON(w, http.StatusOK, healthResponse{
+			Status:  "ok",
+			Service: dependencies.Info.Service,
+			Version: dependencies.Info.Version,
+		})
+	}))
+	mux.HandleFunc("/readyz", method(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
+		if dependencies.Readiness == nil {
+			logger.Error("readiness dependency is unavailable")
+			httpx.WriteError(w, apierror.New(http.StatusServiceUnavailable, apierror.CodeNotReady, "service not ready"))
 			return
 		}
-
-		writeJSON(w, http.StatusOK, healthResponse{
-			Status:  "ok",
-			Service: info.Service,
-			Version: info.Version,
-		})
-	})
+		if err := dependencies.Readiness.Ping(r.Context()); err != nil {
+			logger.Error("readiness check failed", "error", err)
+			httpx.WriteError(w, apierror.Wrap(err, http.StatusServiceUnavailable, apierror.CodeNotReady, "service not ready"))
+			return
+		}
+		httpx.WriteJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
+	}))
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
-		writeJSON(w, http.StatusNotFound, errorResponse{Error: "route not found"})
+		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})
-	return mux
+
+	return accessLog(logger, mux)
 }
 
-func writeJSON(w http.ResponseWriter, status int, value any) {
-	w.Header().Set("Content-Type", "application/json; charset=utf-8")
-	w.WriteHeader(status)
-	_ = json.NewEncoder(w).Encode(value)
+func method(allowed string, next http.HandlerFunc) http.HandlerFunc {
+	return func(w http.ResponseWriter, r *http.Request) {
+		if r.Method != allowed {
+			w.Header().Set("Allow", allowed)
+			httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+			return
+		}
+		next(w, r)
+	}
 }
