@@ -8,6 +8,7 @@ import (
 
 	"aster-gateway/internal/apierror"
 	"aster-gateway/internal/httpx"
+	"aster-gateway/internal/identity"
 )
 
 // Info contains public build information returned by operational endpoints.
@@ -24,6 +25,7 @@ type Dependencies struct {
 	Info      Info
 	Logger    *slog.Logger
 	Readiness Readiness
+	Identity  *identity.Service
 }
 
 type healthResponse struct {
@@ -64,6 +66,7 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		}
 		httpx.WriteJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
 	}))
+	registerIdentityRoutes(mux, logger, dependencies.Identity)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})

@@ -12,6 +12,7 @@ import (
 
 	"aster-gateway/internal/app"
 	"aster-gateway/internal/config"
+	"aster-gateway/internal/identity"
 	"aster-gateway/internal/logging"
 	"aster-gateway/internal/storage/sqlstore"
 )
@@ -59,12 +60,43 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}
 	logger.Info("database migrations complete")
 
+	passwords, err := identity.NewPasswords(cfg.Auth.BcryptCost)
+	if err != nil {
+		return fmt.Errorf("initialize password security: %w", err)
+	}
+	tokens, err := identity.NewTokens(identity.TokenOptions{
+		Secret: []byte(cfg.Auth.JWTSecret),
+		Issuer: cfg.Auth.Issuer,
+		TTL:    cfg.Auth.AccessTokenTTL,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize token security: %w", err)
+	}
+	identityService, err := identity.NewService(store, passwords, tokens)
+	if err != nil {
+		return fmt.Errorf("initialize identity service: %w", err)
+	}
+	if cfg.Auth.BootstrapAdminEmail != "" {
+		admin, created, err := identityService.BootstrapAdmin(
+			ctx,
+			cfg.Auth.BootstrapAdminEmail,
+			cfg.Auth.BootstrapAdminPassword,
+		)
+		if err != nil {
+			return fmt.Errorf("bootstrap administrator: %w", err)
+		}
+		if created {
+			logger.Info("administrator bootstrapped", "user_id", admin.ID, "email", admin.Email)
+		}
+	}
+
 	server := &http.Server{
 		Addr: cfg.HTTP.Addr,
 		Handler: app.NewHandler(app.Dependencies{
 			Info:      app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
 			Logger:    logger,
 			Readiness: store,
+			Identity:  identityService,
 		}),
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
 		ReadTimeout:       cfg.HTTP.ReadTimeout,

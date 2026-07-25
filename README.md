@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、统一错误响应、SQLite 持久化和数据库迁移基础。模型服务商接入、身份认证、智能路由和额度管理将在后续里程碑中逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、统一错误响应、SQLite 持久化、管理员认证和角色权限控制。模型服务商接入、智能路由和额度管理将在后续里程碑中逐步实现。
 
 ## 项目结构
 
@@ -12,6 +12,7 @@ internal/app/     HTTP 应用与接口契约
 internal/config/  环境配置加载与校验
 internal/logging/ JSON 结构化日志
 internal/httpx/   HTTP JSON 响应工具
+internal/identity/ 用户、密码、JWT 与认证服务
 internal/storage/ 数据库连接与迁移
 frontend/         React 和 TypeScript 前端应用
 .github/          持续集成配置
@@ -56,8 +57,36 @@ curl http://127.0.0.1:8080/readyz
 | `DATABASE_DSN` | `file:aster-gateway.db` | SQLite 数据库地址 |
 | `DATABASE_MAX_OPEN_CONNS` | `1` | 最大打开连接数 |
 | `DATABASE_MAX_IDLE_CONNS` | `1` | 最大空闲连接数 |
+| `AUTH_ISSUER` | `aster-gateway` | JWT 签发者 |
+| `AUTH_JWT_SECRET` | 开发环境专用值 | JWT 签名密钥，生产环境必须显式配置至少 32 字节 |
+| `AUTH_ACCESS_TOKEN_TTL` | `1h` | 管理端访问令牌有效期 |
+| `AUTH_BCRYPT_COST` | `12` | bcrypt 密码哈希成本，允许 10 到 14 |
+| `AUTH_BOOTSTRAP_ADMIN_EMAIL` | 空 | 首位管理员邮箱，必须与密码同时配置 |
+| `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | 空 | 首位管理员密码，长度 12 到 72 字节 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
+
+首次启动时可以临时注入管理员引导配置。数据库已有用户后，该配置不会重复创建用户：
+
+```powershell
+$env:AUTH_BOOTSTRAP_ADMIN_EMAIL = "admin@example.com"
+$env:AUTH_BOOTSTRAP_ADMIN_PASSWORD = "replace-with-a-strong-password"
+$env:AUTH_JWT_SECRET = "replace-with-at-least-32-random-characters"
+go run ./cmd/server
+```
+
+管理员创建成功后，应从长期运行环境中移除引导密码。
+
+## 管理端认证接口
+
+| 方法 | 路径 | 权限 | 作用 |
+| --- | --- | --- | --- |
+| `POST` | `/api/v1/auth/login` | 公开 | 使用后台邮箱和密码登录 |
+| `GET` | `/api/v1/auth/me` | 已登录 | 读取当前用户 |
+| `GET` | `/api/v1/admin/users` | `admin` | 列出后台用户 |
+| `POST` | `/api/v1/admin/users` | `admin` | 创建 `admin` 或 `operator` |
+
+受保护接口使用 `Authorization: Bearer <access_token>`。访问令牌是短期 JWT；服务会在每次请求中重新确认数据库用户仍处于启用状态。
 
 ## 启动前端
 
@@ -94,6 +123,9 @@ make check
 - 基于 `log/slog` 的 JSON 日志和 HTTP 访问日志。
 - 统一、可脱敏的 API 错误响应。
 - 基于 `database/sql` 的 SQLite 连接与幂等迁移。
+- bcrypt 密码哈希、管理员引导和严格 HS256 JWT。
+- `admin`、`operator` 两级后台角色权限控制。
+- 登录、当前用户和管理员用户管理接口。
 - React/TypeScript 运维界面基础。
 - Go 单元测试和静态检查。
 - 前端类型检查与生产构建。
@@ -102,7 +134,7 @@ make check
 
 ## 安全边界
 
-当前里程碑不包含任何模型服务商凭据，也不包含消费者账号池。后续集成只会接受上游服务商明确授权的凭据和访问方式。密钥加密、权限控制、调用审计和流量限制将在对应设计完成后实现。
+当前里程碑不包含任何模型服务商凭据，也不包含消费者账号池。后续集成只会接受上游服务商明确授权的凭据和访问方式。模型服务商密钥加密、调用审计和流量限制将在对应设计完成后实现。登录速率限制计划在 Day 14 完成；在此之前不要把管理端登录接口直接暴露到不可信公网。
 
 ## 开发方式
 

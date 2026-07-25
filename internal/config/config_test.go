@@ -21,11 +21,15 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Database.Driver != "sqlite" || cfg.Database.MaxOpenConns != 1 {
 		t.Fatalf("unexpected database config: %+v", cfg.Database)
 	}
+	if cfg.Auth.Issuer != "aster-gateway" || cfg.Auth.AccessTokenTTL != time.Hour || cfg.Auth.BcryptCost != 12 {
+		t.Fatalf("unexpected auth config: %+v", cfg.Auth)
+	}
 }
 
 func TestLoadOverrides(t *testing.T) {
 	values := map[string]string{
 		"APP_ENV":                 "production",
+		"AUTH_JWT_SECRET":         "production-secret-with-at-least-32-bytes",
 		"HTTP_ADDR":               "0.0.0.0:9000",
 		"HTTP_SHUTDOWN_TIMEOUT":   "15s",
 		"LOG_LEVEL":               "debug",
@@ -45,6 +49,53 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if cfg.Database.MaxOpenConns != 4 || cfg.Database.MaxIdleConns != 2 {
 		t.Fatalf("database overrides not applied: %+v", cfg.Database)
+	}
+}
+
+func TestLoadRequiresProductionJWTSecret(t *testing.T) {
+	_, err := Load(func(key string) (string, bool) {
+		if key == "APP_ENV" {
+			return "production", true
+		}
+		return "", false
+	})
+	if err == nil || !strings.Contains(err.Error(), "AUTH_JWT_SECRET") {
+		t.Fatalf("Load() error = %v, want production JWT secret error", err)
+	}
+}
+
+func TestLoadValidatesBootstrapPair(t *testing.T) {
+	_, err := Load(func(key string) (string, bool) {
+		if key == "AUTH_BOOTSTRAP_ADMIN_EMAIL" {
+			return "admin@example.com", true
+		}
+		return "", false
+	})
+	if err == nil || !strings.Contains(err.Error(), "configured together") {
+		t.Fatalf("Load() error = %v, want bootstrap pair error", err)
+	}
+}
+
+func TestLoadPreservesSecretWhitespace(t *testing.T) {
+	secret := "  0123456789abcdef0123456789abcdef  "
+	password := " password-with-spaces "
+	cfg, err := Load(func(key string) (string, bool) {
+		switch key {
+		case "AUTH_JWT_SECRET":
+			return secret, true
+		case "AUTH_BOOTSTRAP_ADMIN_EMAIL":
+			return "admin@example.com", true
+		case "AUTH_BOOTSTRAP_ADMIN_PASSWORD":
+			return password, true
+		default:
+			return "", false
+		}
+	})
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if cfg.Auth.JWTSecret != secret || cfg.Auth.BootstrapAdminPassword != password {
+		t.Fatal("secret configuration was modified")
 	}
 }
 
