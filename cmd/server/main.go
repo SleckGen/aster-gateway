@@ -1,3 +1,4 @@
+// Package main 提供 Aster Gateway 服务进程的启动、组装和优雅关闭入口。
 package main
 
 import (
@@ -18,28 +19,35 @@ import (
 	"aster-gateway/internal/storage/sqlstore"
 )
 
+// main 加载配置和日志器，建立信号上下文并运行服务。
 func main() {
+	// 1. 在创建业务依赖前读取并校验全部环境配置。
 	cfg, err := config.FromEnv()
 	if err != nil {
 		slog.Error("configuration rejected", "error", err)
 		os.Exit(1)
 	}
 
+	// 2. 使用配置级别创建统一 JSON 日志器。
 	logger, err := logging.New(os.Stdout, cfg.Logging.Level)
 	if err != nil {
 		slog.Error("logger configuration rejected", "error", err)
 		os.Exit(1)
 	}
 
+	// 3. 把中断和终止信号转换为可向下传播的取消上下文。
 	ctx, stop := signal.NotifyContext(context.Background(), os.Interrupt, syscall.SIGTERM)
 	defer stop()
+	// 4. 运行服务；任何启动或运行错误都会记录并以非零状态退出。
 	if err := run(ctx, cfg, logger); err != nil {
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
 	}
 }
 
+// run 按依赖顺序组装数据库、身份、令牌和 HTTP 服务，并执行优雅关闭。
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
+	// 1. 创建数据库连接池并验证连通性。
 	store, err := sqlstore.Open(ctx, sqlstore.Options{
 		Driver:       cfg.Database.Driver,
 		DSN:          cfg.Database.DSN,
@@ -49,6 +57,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize persistence: %w", err)
 	}
+	// 连接池在 HTTP 服务完全停止后关闭，关闭失败只记录日志。
 	defer func() {
 		if err := store.Close(); err != nil {
 			logger.Error("database close failed", "error", err)
@@ -56,15 +65,18 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}()
 	logger.Info("database connected", "driver", cfg.Database.Driver)
 
+	// 2. 在监听端口前完成全部数据库迁移。
 	if err := store.Migrate(ctx); err != nil {
 		return fmt.Errorf("migrate persistence: %w", err)
 	}
 	logger.Info("database migrations complete")
 
+	// 3. 创建密码和后台 JWT 安全组件。
 	passwords, err := identity.NewPasswords(cfg.Auth.BcryptCost)
 	if err != nil {
 		return fmt.Errorf("initialize password security: %w", err)
 	}
+	// tokens 使用配置的签发者、密钥和有效期。
 	tokens, err := identity.NewTokens(identity.TokenOptions{
 		Secret: []byte(cfg.Auth.JWTSecret),
 		Issuer: cfg.Auth.Issuer,
@@ -73,10 +85,12 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize token security: %w", err)
 	}
+	// 4. 注入仓储、密码和 JWT 组件，创建身份服务。
 	identityService, err := identity.NewService(store, passwords, tokens)
 	if err != nil {
 		return fmt.Errorf("initialize identity service: %w", err)
 	}
+	// 5. 只有成对配置了引导凭据时才尝试幂等创建首位管理员。
 	if cfg.Auth.BootstrapAdminEmail != "" {
 		admin, created, err := identityService.BootstrapAdmin(
 			ctx,
@@ -87,14 +101,17 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 			return fmt.Errorf("bootstrap administrator: %w", err)
 		}
 		if created {
+			// 日志只包含公开用户信息，不包含密码或哈希。
 			logger.Info("administrator bootstrapped", "user_id", admin.ID, "email", admin.Email)
 		}
 	}
+	// 6. 创建供后续模型接口验证下游调用者的 API 令牌服务。
 	apiTokenService, err := apitoken.NewService(store, apitoken.Options{})
 	if err != nil {
 		return fmt.Errorf("initialize API token service: %w", err)
 	}
 
+	// 7. 组装 HTTP 服务器、路由依赖和生命周期超时。
 	server := &http.Server{
 		Addr: cfg.HTTP.Addr,
 		Handler: app.NewHandler(app.Dependencies{
@@ -110,12 +127,15 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		IdleTimeout:       cfg.HTTP.IdleTimeout,
 	}
 
+	// serveErr 缓冲监听协程的唯一终止结果，避免关闭流程阻塞协程。
 	serveErr := make(chan error, 1)
+	// 8. 在独立协程中启动阻塞的 HTTP 监听。
 	go func() {
 		logger.Info("http server listening", "address", cfg.HTTP.Addr, "environment", cfg.App.Env, "version", cfg.App.Version)
 		serveErr <- server.ListenAndServe()
 	}()
 
+	// 9. 等待监听失败、服务器关闭或操作系统终止信号。
 	select {
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -126,11 +146,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("shutdown requested")
 	}
 
+	// 10. 在独立超时上下文中停止接受新请求并等待活跃请求完成。
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown HTTP server: %w", err)
 	}
+	// 11. 回收监听协程，并忽略正常的 ServerClosed 结果。
 	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP during shutdown: %w", err)
 	}

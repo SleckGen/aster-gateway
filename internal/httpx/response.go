@@ -7,24 +7,33 @@ import (
 	"aster-gateway/internal/apierror"
 )
 
+// errorEnvelope 是所有 API 错误响应的顶层 JSON 包装结构。
 type errorEnvelope struct {
+	// Error 保存稳定的公开错误内容。
 	Error errorBody `json:"error"`
 }
 
+// errorBody 定义客户端可见的错误码和消息。
 type errorBody struct {
-	Code    string `json:"code"`
+	// Code 是供客户端分支判断的稳定错误码。
+	Code string `json:"code"`
+	// Message 是不包含内部实现细节的公开提示。
 	Message string `json:"message"`
 }
 
-// WriteJSON writes a JSON response with a stable content type.
+// WriteJSON 写入带有固定 Content-Type 的 JSON 响应和指定状态码。
 func WriteJSON(w http.ResponseWriter, status int, value any) {
+	// 1. 在写入状态码前设置响应类型，确保客户端按 UTF-8 JSON 解析。
 	w.Header().Set("Content-Type", "application/json; charset=utf-8")
 	w.WriteHeader(status)
+	// 2. 响应头已经提交，编码失败只能由上层日志或连接状态处理。
 	_ = json.NewEncoder(w).Encode(value)
 }
 
-// WriteError serializes only the public portion of an error.
+// WriteError 仅序列化错误的公开部分，未知错误会被自动脱敏。
 func WriteError(w http.ResponseWriter, err error) {
+	// 1. 将领域错误或未知错误转换为稳定的公开三元组。
 	status, code, message := apierror.Public(err)
+	// 2. 使用统一错误信封输出，避免各接口出现不同错误结构。
 	WriteJSON(w, status, errorEnvelope{Error: errorBody{Code: code, Message: message}})
 }

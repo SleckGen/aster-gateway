@@ -6,7 +6,9 @@ import (
 	"testing"
 )
 
+// TestOpenPingAndMigrateAreIdempotent 验证连接、探活和重复迁移行为。
 func TestOpenPingAndMigrateAreIdempotent(t *testing.T) {
+	// Arrange：创建单连接共享内存 SQLite。
 	ctx := context.Background()
 	store, err := Open(ctx, Options{
 		Driver:       "sqlite",
@@ -19,6 +21,7 @@ func TestOpenPingAndMigrateAreIdempotent(t *testing.T) {
 	}
 	t.Cleanup(func() { _ = store.Close() })
 
+	// Act：探活并连续执行两次迁移。
 	if err := store.Ping(ctx); err != nil {
 		t.Fatalf("Ping() error = %v", err)
 	}
@@ -29,6 +32,7 @@ func TestOpenPingAndMigrateAreIdempotent(t *testing.T) {
 		t.Fatalf("second Migrate() error = %v", err)
 	}
 
+	// Assert：迁移版本只记录三条且业务表可用。
 	var count int
 	if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
@@ -41,7 +45,9 @@ func TestOpenPingAndMigrateAreIdempotent(t *testing.T) {
 	}
 }
 
+// TestOpenRejectsUnknownDriver 验证未注册数据库驱动会在启动阶段失败。
 func TestOpenRejectsUnknownDriver(t *testing.T) {
+	// Act / Assert：使用不存在驱动打开数据库必须返回错误。
 	_, err := Open(context.Background(), Options{Driver: "missing", DSN: "unused", MaxOpenConns: 1})
 	if err == nil {
 		t.Fatal("Open() error = nil, want error")

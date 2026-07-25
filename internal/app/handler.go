@@ -1,3 +1,4 @@
+// Package app 组装 HTTP 路由、中间件、管理接口和运行状态端点。
 package app
 
 import (
@@ -12,41 +13,59 @@ import (
 	"aster-gateway/internal/identity"
 )
 
-// Info contains public build information returned by operational endpoints.
+// Info 保存运行状态端点可以公开的应用构建信息。
 type Info struct {
+	// Service 是当前服务名称。
 	Service string
+	// Version 是当前构建版本。
 	Version string
 }
 
+// Readiness 定义就绪检查所需的最小依赖探测能力。
 type Readiness interface {
+	// Ping 验证关键依赖在给定上下文内是否可用。
 	Ping(context.Context) error
 }
 
+// Dependencies 汇总构建 HTTP Handler 所需的全部显式依赖。
 type Dependencies struct {
-	Info      Info
-	Logger    *slog.Logger
+	// Info 提供健康检查公开信息。
+	Info Info
+	// Logger 记录请求和内部错误，不得记录凭据。
+	Logger *slog.Logger
+	// Readiness 提供数据库等关键依赖的就绪状态。
 	Readiness Readiness
-	Identity  *identity.Service
+	// Identity 提供后台登录、JWT 和用户管理能力。
+	Identity *identity.Service
+	// APITokens 提供下游 API 令牌管理能力。
 	APITokens *apitoken.Service
 }
 
+// healthResponse 是存活检查的公开响应。
 type healthResponse struct {
-	Status  string `json:"status"`
+	// Status 表示当前进程可以处理请求。
+	Status string `json:"status"`
+	// Service 是服务名称。
 	Service string `json:"service"`
+	// Version 是构建版本。
 	Version string `json:"version"`
 }
 
+// readinessResponse 是关键依赖全部可用时的响应。
 type readinessResponse struct {
+	// Status 固定为 ready。
 	Status string `json:"status"`
 }
 
-// NewHandler builds the application's public HTTP surface.
+// NewHandler 注册全部公开路由并应用统一访问日志中间件。
 func NewHandler(dependencies Dependencies) http.Handler {
+	// 1. 缺少显式日志器时使用丢弃输出的安全默认值。
 	logger := dependencies.Logger
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
 
+	// 2. 创建根路由器并注册不依赖业务身份的运行状态端点。
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", method(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, healthResponse{
@@ -56,11 +75,13 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		})
 	}))
 	mux.HandleFunc("/readyz", method(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
+		// 就绪检查必须存在依赖探测器。
 		if dependencies.Readiness == nil {
 			logger.Error("readiness dependency is unavailable")
 			httpx.WriteError(w, apierror.New(http.StatusServiceUnavailable, apierror.CodeNotReady, "service not ready"))
 			return
 		}
+		// 数据库等关键依赖不可用时返回 503，并只在日志中保留底层原因。
 		if err := dependencies.Readiness.Ping(r.Context()); err != nil {
 			logger.Error("readiness check failed", "error", err)
 			httpx.WriteError(w, apierror.Wrap(err, http.StatusServiceUnavailable, apierror.CodeNotReady, "service not ready"))
@@ -68,22 +89,29 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		}
 		httpx.WriteJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
 	}))
+	// 3. 注册身份和 API 令牌管理路由。
 	registerIdentityRoutes(mux, logger, dependencies.Identity)
 	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
+	// 4. 最后注册兜底 404，确保错误契约统一。
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})
 
+	// 5. 用访问日志包装完整路由树。
 	return accessLog(logger, mux)
 }
 
+// method 把单个 HTTP 方法约束包装为可复用的 HandlerFunc。
 func method(allowed string, next http.HandlerFunc) http.HandlerFunc {
+	// 返回闭包以保留允许方法和下游处理器。
 	return func(w http.ResponseWriter, r *http.Request) {
+		// 1. 拒绝不支持的方法并通过 Allow 头声明合法方法。
 		if r.Method != allowed {
 			w.Header().Set("Allow", allowed)
 			httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
 			return
 		}
+		// 2. 方法匹配后才进入业务处理器。
 		next(w, r)
 	}
 }

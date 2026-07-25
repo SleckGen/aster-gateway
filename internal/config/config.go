@@ -1,3 +1,4 @@
+// Package config 集中读取、解析并校验 Aster Gateway 的运行时配置。
 package config
 
 import (
@@ -11,67 +12,102 @@ import (
 	"unicode/utf8"
 )
 
+// defaultDevelopmentJWTSecret 是仅供非生产环境本地启动使用的默认 JWT 密钥。
 const defaultDevelopmentJWTSecret = "aster-gateway-development-secret-change-me"
 
-// LookupFunc returns the value associated with a configuration key.
+// LookupFunc 抽象配置键查询函数，便于生产环境读取系统变量并在测试中注入数据。
 type LookupFunc func(string) (string, bool)
 
-// Config contains all runtime configuration used by the application.
+// Config 汇总应用启动和运行所需的全部配置分组。
 type Config struct {
-	App      App
-	HTTP     HTTP
-	Logging  Logging
+	// App 保存应用身份和运行环境配置。
+	App App
+	// HTTP 保存 HTTP 服务器生命周期配置。
+	HTTP HTTP
+	// Logging 保存结构化日志配置。
+	Logging Logging
+	// Database 保存数据库连接池配置。
 	Database Database
-	Auth     Auth
+	// Auth 保存后台认证和管理员引导配置。
+	Auth Auth
 }
 
+// App 描述应用名称、版本和环境。
 type App struct {
-	Name    string
+	// Name 是健康检查和日志使用的服务名称。
+	Name string
+	// Version 是对外暴露的构建版本。
 	Version string
-	Env     string
+	// Env 标识 development、test 或 production 运行环境。
+	Env string
 }
 
+// HTTP 描述 HTTP 监听地址及各阶段超时。
 type HTTP struct {
-	Addr              string
+	// Addr 是 host:port 格式的监听地址。
+	Addr string
+	// ReadHeaderTimeout 限制读取请求头的最长时间。
 	ReadHeaderTimeout time.Duration
-	ReadTimeout       time.Duration
-	WriteTimeout      time.Duration
-	IdleTimeout       time.Duration
-	ShutdownTimeout   time.Duration
+	// ReadTimeout 限制读取完整请求的最长时间。
+	ReadTimeout time.Duration
+	// WriteTimeout 限制写入响应的最长时间。
+	WriteTimeout time.Duration
+	// IdleTimeout 限制 keep-alive 空闲连接的存活时间。
+	IdleTimeout time.Duration
+	// ShutdownTimeout 限制优雅关闭等待时间。
+	ShutdownTimeout time.Duration
 }
 
+// Logging 描述日志输出策略。
 type Logging struct {
+	// Level 是允许输出的最低日志级别。
 	Level string
 }
 
+// Database 描述 SQL 驱动、连接地址和连接池大小。
 type Database struct {
-	Driver       string
-	DSN          string
+	// Driver 是 database/sql 使用的驱动名称。
+	Driver string
+	// DSN 是数据库驱动使用的连接字符串。
+	DSN string
+	// MaxOpenConns 是连接池允许同时打开的最大连接数。
 	MaxOpenConns int
+	// MaxIdleConns 是连接池保留的最大空闲连接数。
 	MaxIdleConns int
 }
 
+// Auth 描述后台 JWT、密码哈希和首位管理员引导策略。
 type Auth struct {
-	Issuer                 string
-	JWTSecret              string
-	AccessTokenTTL         time.Duration
-	BcryptCost             int
-	BootstrapAdminEmail    string
+	// Issuer 是 JWT iss 声明的固定值。
+	Issuer string
+	// JWTSecret 是 HS256 签名密钥，不得写入日志。
+	JWTSecret string
+	// AccessTokenTTL 是后台访问令牌有效期。
+	AccessTokenTTL time.Duration
+	// BcryptCost 是密码哈希使用的 bcrypt 成本。
+	BcryptCost int
+	// BootstrapAdminEmail 是可选的首位管理员邮箱。
+	BootstrapAdminEmail string
+	// BootstrapAdminPassword 是可选的首位管理员密码。
 	BootstrapAdminPassword string
 }
 
-// FromEnv loads configuration from the process environment.
+// FromEnv 从当前进程环境变量加载并校验配置。
 func FromEnv() (Config, error) {
+	// 统一委托给可测试的 Load，避免出现两套解析逻辑。
 	return Load(os.LookupEnv)
 }
 
-// Load parses and validates configuration with an injectable lookup function.
+// Load 使用可注入的键查询函数解析全部配置，并一次性返回所有校验问题。
 func Load(lookup LookupFunc) (Config, error) {
+	// 1. 缺省查询函数表示没有任何外部覆盖值。
 	if lookup == nil {
 		lookup = func(string) (string, bool) { return "", false }
 	}
 
+	// issues 收集全部配置问题，避免用户逐次启动才能发现下一个错误。
 	var issues []string
+	// stringValue 读取普通字符串并清理首尾空白。
 	stringValue := func(key, fallback string) string {
 		value, ok := lookup(key)
 		if !ok {
@@ -79,6 +115,7 @@ func Load(lookup LookupFunc) (Config, error) {
 		}
 		return strings.TrimSpace(value)
 	}
+	// rawValue 读取密钥和密码等必须保持原样的敏感字符串。
 	rawValue := func(key, fallback string) string {
 		value, ok := lookup(key)
 		if !ok {
@@ -86,6 +123,7 @@ func Load(lookup LookupFunc) (Config, error) {
 		}
 		return value
 	}
+	// durationValue 解析正时长，并在失败时保留默认值以继续其他校验。
 	durationValue := func(key string, fallback time.Duration) time.Duration {
 		raw := stringValue(key, fallback.String())
 		value, err := time.ParseDuration(raw)
@@ -95,6 +133,7 @@ func Load(lookup LookupFunc) (Config, error) {
 		}
 		return value
 	}
+	// intValue 解析整数，并在失败时保留默认值以继续其他校验。
 	intValue := func(key string, fallback int) int {
 		raw := stringValue(key, strconv.Itoa(fallback))
 		value, err := strconv.Atoi(raw)
@@ -105,6 +144,7 @@ func Load(lookup LookupFunc) (Config, error) {
 		return value
 	}
 
+	// 2. 使用集中默认值构造完整配置，显式环境变量会覆盖对应字段。
 	cfg := Config{
 		App: App{
 			Name:    stringValue("APP_NAME", "aster-gateway"),
@@ -136,6 +176,7 @@ func Load(lookup LookupFunc) (Config, error) {
 		},
 	}
 
+	// 3. 校验应用身份和运行环境枚举。
 	if cfg.App.Name == "" {
 		issues = append(issues, "APP_NAME must not be empty")
 	}
@@ -148,6 +189,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	if _, _, err := net.SplitHostPort(cfg.HTTP.Addr); err != nil {
 		issues = append(issues, "HTTP_ADDR must be a valid host:port")
 	}
+	// 4. 校验日志级别、数据库驱动和连接池边界。
 	if !oneOf(cfg.Logging.Level, "debug", "info", "warn", "error") {
 		issues = append(issues, "LOG_LEVEL must be one of debug, info, warn, error")
 	}
@@ -163,6 +205,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	if cfg.Database.MaxIdleConns < 0 || cfg.Database.MaxIdleConns > cfg.Database.MaxOpenConns {
 		issues = append(issues, "DATABASE_MAX_IDLE_CONNS must be between zero and DATABASE_MAX_OPEN_CONNS")
 	}
+	// 5. 校验认证密钥、令牌有效期和密码哈希强度。
 	if cfg.Auth.Issuer == "" {
 		issues = append(issues, "AUTH_ISSUER must not be empty")
 	}
@@ -180,6 +223,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	hasBootstrapEmail := cfg.Auth.BootstrapAdminEmail != ""
 	hasBootstrapPassword := cfg.Auth.BootstrapAdminPassword != ""
+	// 6. 管理员引导邮箱和密码必须成对出现，并分别满足格式要求。
 	if hasBootstrapEmail != hasBootstrapPassword {
 		issues = append(issues, "AUTH_BOOTSTRAP_ADMIN_EMAIL and AUTH_BOOTSTRAP_ADMIN_PASSWORD must be configured together")
 	}
@@ -198,20 +242,28 @@ func Load(lookup LookupFunc) (Config, error) {
 		}
 	}
 	if len(issues) > 0 {
+		// 7. 任何问题都会阻止启动，并通过单个错误一次性返回。
 		return Config{}, &ValidationError{Issues: issues}
 	}
+	// 8. 只有完全合法的配置才会交给应用启动流程。
 	return cfg, nil
 }
 
+// ValidationError 表示一个或多个配置字段不合法。
 type ValidationError struct {
+	// Issues 按解析和校验顺序保存可定位的配置问题。
 	Issues []string
 }
 
+// Error 实现 error 接口，并把全部配置问题组合为一条启动错误。
 func (e *ValidationError) Error() string {
+	// 使用分号分隔问题，便于终端中一次查看并修复所有配置。
 	return "invalid configuration: " + strings.Join(e.Issues, "; ")
 }
 
+// oneOf 判断字符串是否精确匹配允许值集合中的任意一项。
 func oneOf(value string, allowed ...string) bool {
+	// 顺序遍历短枚举集合，比额外构造 map 更直接。
 	for _, candidate := range allowed {
 		if value == candidate {
 			return true

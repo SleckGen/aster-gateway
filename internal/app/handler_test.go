@@ -12,13 +12,21 @@ import (
 	"testing"
 )
 
+// readinessStub 为运行状态测试提供可控的依赖探测结果。
 type readinessStub struct {
+	// err 是 Ping 调用应返回的预设错误。
 	err error
 }
 
-func (s readinessStub) Ping(context.Context) error { return s.err }
+// Ping 返回测试预设的就绪错误。
+func (s readinessStub) Ping(context.Context) error {
+	// 不访问外部依赖，直接返回夹具状态。
+	return s.err
+}
 
+// newTestHandler 创建带内存日志和可控就绪依赖的 HTTP Handler。
 func newTestHandler(readiness Readiness, logs *bytes.Buffer) http.Handler {
+	// logger 把访问日志写入调用方提供的缓冲区。
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	return NewHandler(Dependencies{
 		Info:      Info{Service: "aster-gateway", Version: "test"},
@@ -27,14 +35,18 @@ func newTestHandler(readiness Readiness, logs *bytes.Buffer) http.Handler {
 	})
 }
 
+// TestHealthz 验证存活检查响应和访问日志字段。
 func TestHealthz(t *testing.T) {
+	// Arrange：创建健康处理器和 GET 请求。
 	var logs bytes.Buffer
 	handler := newTestHandler(readinessStub{}, &logs)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
 
+	// Act：执行请求。
 	handler.ServeHTTP(recorder, request)
 
+	// Assert：响应内容和日志指标正确。
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
 	}
@@ -52,17 +64,24 @@ func TestHealthz(t *testing.T) {
 	}
 }
 
+// TestReadyz 验证就绪、数据库不可用和缺少依赖三种状态。
 func TestReadyz(t *testing.T) {
+	// tests 描述每种就绪依赖输入及期望响应。
 	tests := []struct {
-		name       string
-		readiness  Readiness
+		// name 是子测试名称。
+		name string
+		// readiness 是注入的依赖探测器。
+		readiness Readiness
+		// wantStatus 是期望 HTTP 状态码。
 		wantStatus int
-		wantBody   string
+		// wantBody 是响应体必须包含的稳定字段。
+		wantBody string
 	}{
 		{name: "ready", readiness: readinessStub{}, wantStatus: http.StatusOK, wantBody: `"status":"ready"`},
 		{name: "database unavailable", readiness: readinessStub{err: errors.New("database detail")}, wantStatus: http.StatusServiceUnavailable, wantBody: `"code":"service_not_ready"`},
 		{name: "missing dependency", readiness: nil, wantStatus: http.StatusServiceUnavailable, wantBody: `"code":"service_not_ready"`},
 	}
+	// 逐项执行 Arrange、Act、Assert。
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			var logs bytes.Buffer
@@ -79,7 +98,9 @@ func TestReadyz(t *testing.T) {
 	}
 }
 
+// TestHealthzRejectsOtherMethods 验证存活端点拒绝非 GET 方法。
 func TestHealthzRejectsOtherMethods(t *testing.T) {
+	// Arrange / Act：向存活端点发送 POST。
 	var logs bytes.Buffer
 	handler := newTestHandler(readinessStub{}, &logs)
 	recorder := httptest.NewRecorder()
@@ -94,7 +115,9 @@ func TestHealthzRejectsOtherMethods(t *testing.T) {
 	}
 }
 
+// TestUnknownRoute 验证未知路径使用统一 404 错误契约。
 func TestUnknownRoute(t *testing.T) {
+	// Arrange / Act：请求未注册路径。
 	var logs bytes.Buffer
 	handler := newTestHandler(readinessStub{}, &logs)
 	recorder := httptest.NewRecorder()
@@ -103,3 +126,6 @@ func TestUnknownRoute(t *testing.T) {
 		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
 	}
 }
+
+// Assert：返回 405、Allow 头和稳定错误码。
+// Assert：状态码和稳定错误码正确。

@@ -18,16 +18,25 @@ import (
 	"golang.org/x/crypto/bcrypt"
 )
 
+// authFixture 汇总认证和令牌 HTTP 集成测试所需的真实依赖。
 type authFixture struct {
-	handler   http.Handler
-	service   *identity.Service
+	// handler 是完整应用路由。
+	handler http.Handler
+	// service 是身份领域服务，测试可用于切换用户状态。
+	service *identity.Service
+	// apiTokens 是下游令牌服务。
 	apiTokens *apitoken.Service
-	admin     identity.User
-	operator  identity.User
+	// admin 是测试管理员。
+	admin identity.User
+	// operator 是测试操作员。
+	operator identity.User
 }
 
+// newAuthFixture 创建内存 SQLite、真实领域服务和完整 HTTP Handler。
 func newAuthFixture(t *testing.T) authFixture {
+	// 标记为测试辅助函数，使依赖初始化失败定位到具体测试。
 	t.Helper()
+	// 1. 创建并迁移每个测试独享的内存数据库。
 	ctx := context.Background()
 	database, err := sqlstore.Open(ctx, sqlstore.Options{
 		Driver:       "sqlite",
@@ -42,6 +51,7 @@ func newAuthFixture(t *testing.T) authFixture {
 	if err := database.Migrate(ctx); err != nil {
 		t.Fatalf("migrate store: %v", err)
 	}
+	// 2. 使用低测试成本构造密码、JWT 和下游令牌服务。
 	passwords, err := identity.NewPasswords(bcrypt.MinCost)
 	if err != nil {
 		t.Fatalf("new passwords: %v", err)
@@ -62,6 +72,7 @@ func newAuthFixture(t *testing.T) authFixture {
 	if err != nil {
 		t.Fatalf("new API token service: %v", err)
 	}
+	// 3. 幂等引导管理员并创建一个操作员。
 	admin, created, err := service.BootstrapAdmin(ctx, "admin@example.com", "administrator-password")
 	if err != nil || !created {
 		t.Fatalf("bootstrap admin = %+v, %t, %v", admin, created, err)
@@ -74,6 +85,7 @@ func newAuthFixture(t *testing.T) authFixture {
 		t.Fatalf("create operator: %v", err)
 	}
 
+	// 4. 注入真实服务并返回可复用测试夹具。
 	logger := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))
 	handler := NewHandler(Dependencies{
 		Info:      Info{Service: "aster-gateway", Version: "test"},
@@ -85,7 +97,9 @@ func newAuthFixture(t *testing.T) authFixture {
 	return authFixture{handler: handler, service: service, apiTokens: apiTokens, admin: admin, operator: operator}
 }
 
+// TestLoginAndCurrentUser 验证登录成功、JWT 返回和当前用户接口脱敏。
 func TestLoginAndCurrentUser(t *testing.T) {
+	// Arrange / Act：以管理员凭据登录。
 	fixture := newAuthFixture(t)
 	login := performLogin(t, fixture.handler, " ADMIN@example.com ", "administrator-password")
 	if login.TokenType != "Bearer" || login.AccessToken == "" || login.ExpiresIn != 3600 {
@@ -95,14 +109,18 @@ func TestLoginAndCurrentUser(t *testing.T) {
 		t.Fatalf("unexpected login user: %+v", login.User)
 	}
 
+	// Act / Assert：使用 JWT 访问当前用户接口。
 	recorder := request(fixture.handler, http.MethodGet, "/api/v1/auth/me", "", login.AccessToken)
 	if recorder.Code != http.StatusOK || strings.Contains(recorder.Body.String(), "password") {
 		t.Fatalf("me response = %d %s", recorder.Code, recorder.Body.String())
 	}
 }
 
+// TestLoginFailureDoesNotRevealAccountState 验证不存在、密码错误和禁用用户响应一致。
 func TestLoginFailureDoesNotRevealAccountState(t *testing.T) {
+	// Arrange：创建包含启用用户的真实认证环境。
 	fixture := newAuthFixture(t)
+	// Act / Assert：不存在用户和错误密码都返回相同错误。
 	for _, body := range []string{
 		`{"email":"missing@example.com","password":"wrong-password-value"}`,
 		`{"email":"admin@example.com","password":"wrong-password-value"}`,
@@ -112,6 +130,7 @@ func TestLoginFailureDoesNotRevealAccountState(t *testing.T) {
 			t.Fatalf("login response = %d %s", recorder.Code, recorder.Body.String())
 		}
 	}
+	// Act：禁用操作员后使用原正确密码登录。
 	if _, err := fixture.service.SetUserStatus(context.Background(), fixture.operator.ID, identity.StatusDisabled); err != nil {
 		t.Fatalf("disable operator: %v", err)
 	}
@@ -127,16 +146,20 @@ func TestLoginFailureDoesNotRevealAccountState(t *testing.T) {
 	}
 }
 
+// TestAdminUserManagementAndRBAC 验证管理员用户管理和操作员越权拒绝。
 func TestAdminUserManagementAndRBAC(t *testing.T) {
+	// Arrange：分别获取管理员和操作员 JWT。
 	fixture := newAuthFixture(t)
 	adminToken := performLogin(t, fixture.handler, "admin@example.com", "administrator-password").AccessToken
 	operatorToken := performLogin(t, fixture.handler, "operator@example.com", "operator-password").AccessToken
 
+	// Assert：操作员不能读取管理员用户列表。
 	forbidden := request(fixture.handler, http.MethodGet, "/api/v1/admin/users", "", operatorToken)
 	if forbidden.Code != http.StatusForbidden || !strings.Contains(forbidden.Body.String(), `"code":"forbidden"`) {
 		t.Fatalf("operator list response = %d %s", forbidden.Code, forbidden.Body.String())
 	}
 
+	// Act / Assert：管理员可以创建新操作员且响应不含密码。
 	created := request(
 		fixture.handler,
 		http.MethodPost,
@@ -148,6 +171,7 @@ func TestAdminUserManagementAndRBAC(t *testing.T) {
 		t.Fatalf("create response = %d %s", created.Code, created.Body.String())
 	}
 
+	// Act / Assert：管理员列表包含新用户且不含密码。
 	list := request(fixture.handler, http.MethodGet, "/api/v1/admin/users", "", adminToken)
 	if list.Code != http.StatusOK || strings.Contains(list.Body.String(), "password") {
 		t.Fatalf("list response = %d %s", list.Code, list.Body.String())
@@ -157,6 +181,7 @@ func TestAdminUserManagementAndRBAC(t *testing.T) {
 		t.Fatalf("list payload = %+v, %v", payload, err)
 	}
 
+	// Assert：重复邮箱返回稳定冲突错误。
 	conflict := request(
 		fixture.handler,
 		http.MethodPost,
@@ -169,24 +194,31 @@ func TestAdminUserManagementAndRBAC(t *testing.T) {
 	}
 }
 
+// TestDisabledUserTokenStopsWorking 验证用户禁用后已经签发的 JWT 立即失效。
 func TestDisabledUserTokenStopsWorking(t *testing.T) {
+	// Arrange：为启用操作员签发 JWT，然后禁用该用户。
 	fixture := newAuthFixture(t)
 	token := performLogin(t, fixture.handler, "operator@example.com", "operator-password").AccessToken
 	if _, err := fixture.service.SetUserStatus(context.Background(), fixture.operator.ID, identity.StatusDisabled); err != nil {
 		t.Fatalf("disable operator: %v", err)
 	}
+	// Act / Assert：旧 JWT 访问当前用户接口得到统一 401。
 	recorder := request(fixture.handler, http.MethodGet, "/api/v1/auth/me", "", token)
 	if recorder.Code != http.StatusUnauthorized || !strings.Contains(recorder.Body.String(), `"code":"unauthorized"`) {
 		t.Fatalf("me response = %d %s", recorder.Code, recorder.Body.String())
 	}
 }
 
+// TestAuthRejectsMissingTokenAndUnknownJSONFields 验证缺少认证和严格 JSON 解码。
 func TestAuthRejectsMissingTokenAndUnknownJSONFields(t *testing.T) {
+	// Arrange：创建完整认证夹具。
 	fixture := newAuthFixture(t)
+	// Act / Assert：缺少 Authorization 头时返回 401。
 	missing := request(fixture.handler, http.MethodGet, "/api/v1/auth/me", "", "")
 	if missing.Code != http.StatusUnauthorized {
 		t.Fatalf("missing token response = %d %s", missing.Code, missing.Body.String())
 	}
+	// Act / Assert：登录请求包含未知字段时返回 400。
 	invalidBody := request(
 		fixture.handler,
 		http.MethodPost,
@@ -199,16 +231,21 @@ func TestAuthRejectsMissingTokenAndUnknownJSONFields(t *testing.T) {
 	}
 }
 
+// performLogin 执行测试登录并解码成功响应。
 func performLogin(t *testing.T, handler http.Handler, email, password string) loginResponse {
+	// 标记为测试辅助函数，使登录失败定位到调用测试。
 	t.Helper()
+	// 1. 把输入凭据编码为请求 JSON。
 	body, err := json.Marshal(loginRequest{Email: email, Password: password})
 	if err != nil {
 		t.Fatalf("marshal login: %v", err)
 	}
+	// 2. 发送登录请求并要求成功状态。
 	recorder := request(handler, http.MethodPost, "/api/v1/auth/login", string(body), "")
 	if recorder.Code != http.StatusOK {
 		t.Fatalf("login response = %d %s", recorder.Code, recorder.Body.String())
 	}
+	// 3. 解码并返回调用方需要的访问令牌。
 	var response loginResponse
 	if err := json.NewDecoder(recorder.Body).Decode(&response); err != nil {
 		t.Fatalf("decode login: %v", err)
@@ -216,14 +253,21 @@ func performLogin(t *testing.T, handler http.Handler, email, password string) lo
 	return response
 }
 
+// request 构造并执行一个可选携带 Bearer JWT 的内存 HTTP 请求。
 func request(handler http.Handler, method, path, body, token string) *httptest.ResponseRecorder {
+	// 1. 创建请求体和 httptest 请求。
 	var reader *strings.Reader
 	reader = strings.NewReader(body)
 	req := httptest.NewRequest(method, path, reader)
+	// 2. 仅在提供令牌时设置 Authorization 头。
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
+	// 3. 执行处理器并返回完整响应记录。
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, req)
 	return recorder
 }
+
+// Assert：登录响应字段和用户脱敏正确。
+// Assert：禁用状态同样映射为统一凭据错误。

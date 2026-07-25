@@ -7,7 +7,9 @@ import (
 	"time"
 )
 
+// TestLoadDefaults 验证没有环境覆盖时会生成完整且合法的默认配置。
 func TestLoadDefaults(t *testing.T) {
+	// Act：使用空查询源加载配置。
 	cfg, err := Load(nil)
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
@@ -26,7 +28,9 @@ func TestLoadDefaults(t *testing.T) {
 	}
 }
 
+// TestLoadOverrides 验证显式环境值会覆盖对应默认配置。
 func TestLoadOverrides(t *testing.T) {
+	// Arrange：构造生产环境所需的合法覆盖集合。
 	values := map[string]string{
 		"APP_ENV":                 "production",
 		"AUTH_JWT_SECRET":         "production-secret-with-at-least-32-bytes",
@@ -37,10 +41,12 @@ func TestLoadOverrides(t *testing.T) {
 		"DATABASE_MAX_OPEN_CONNS": "4",
 		"DATABASE_MAX_IDLE_CONNS": "2",
 	}
+	// Act：通过可注入查询函数加载覆盖值。
 	cfg, err := Load(func(key string) (string, bool) {
 		value, ok := values[key]
 		return value, ok
 	})
+	// Assert：普通配置和连接池配置均使用覆盖值。
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -52,33 +58,42 @@ func TestLoadOverrides(t *testing.T) {
 	}
 }
 
+// TestLoadRequiresProductionJWTSecret 验证生产环境禁止使用开发默认 JWT 密钥。
 func TestLoadRequiresProductionJWTSecret(t *testing.T) {
+	// Act：仅把运行环境切换为 production，不提供显式密钥。
 	_, err := Load(func(key string) (string, bool) {
 		if key == "APP_ENV" {
 			return "production", true
 		}
 		return "", false
 	})
+	// Assert：聚合错误必须包含 JWT 密钥字段。
 	if err == nil || !strings.Contains(err.Error(), "AUTH_JWT_SECRET") {
 		t.Fatalf("Load() error = %v, want production JWT secret error", err)
 	}
 }
 
+// TestLoadValidatesBootstrapPair 验证管理员引导邮箱和密码必须成对配置。
 func TestLoadValidatesBootstrapPair(t *testing.T) {
+	// Act：只提供管理员邮箱。
 	_, err := Load(func(key string) (string, bool) {
 		if key == "AUTH_BOOTSTRAP_ADMIN_EMAIL" {
 			return "admin@example.com", true
 		}
 		return "", false
 	})
+	// Assert：配置加载必须失败并说明成对约束。
 	if err == nil || !strings.Contains(err.Error(), "configured together") {
 		t.Fatalf("Load() error = %v, want bootstrap pair error", err)
 	}
 }
 
+// TestLoadPreservesSecretWhitespace 验证密钥和密码不会被普通字符串清理逻辑修改。
 func TestLoadPreservesSecretWhitespace(t *testing.T) {
+	// Arrange：准备首尾包含空格的密钥和密码。
 	secret := "  0123456789abcdef0123456789abcdef  "
 	password := " password-with-spaces "
+	// Act：加载敏感配置。
 	cfg, err := Load(func(key string) (string, bool) {
 		switch key {
 		case "AUTH_JWT_SECRET":
@@ -91,6 +106,7 @@ func TestLoadPreservesSecretWhitespace(t *testing.T) {
 			return "", false
 		}
 	})
+	// Assert：原始敏感字符串必须逐字节保留。
 	if err != nil {
 		t.Fatalf("Load() error = %v", err)
 	}
@@ -99,7 +115,9 @@ func TestLoadPreservesSecretWhitespace(t *testing.T) {
 	}
 }
 
+// TestLoadAggregatesValidationErrors 验证一次加载会返回全部配置问题。
 func TestLoadAggregatesValidationErrors(t *testing.T) {
+	// Arrange：同时构造多个不同配置分组的错误值。
 	values := map[string]string{
 		"APP_NAME":                "",
 		"APP_ENV":                 "staging",
@@ -110,10 +128,12 @@ func TestLoadAggregatesValidationErrors(t *testing.T) {
 		"DATABASE_MAX_OPEN_CONNS": "0",
 		"DATABASE_MAX_IDLE_CONNS": "2",
 	}
+	// Act：尝试加载无效配置。
 	_, err := Load(func(key string) (string, bool) {
 		value, ok := values[key]
 		return value, ok
 	})
+	// Assert：错误类型正确，并包含每个无效字段名。
 	var validationErr *ValidationError
 	if !errors.As(err, &validationErr) {
 		t.Fatalf("Load() error = %v, want ValidationError", err)
@@ -124,3 +144,5 @@ func TestLoadAggregatesValidationErrors(t *testing.T) {
 		}
 	}
 }
+
+// Assert：逐组检查关键默认值。
