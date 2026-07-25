@@ -26,6 +26,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.Auth.Issuer != "aster-gateway" || cfg.Auth.AccessTokenTTL != time.Hour || cfg.Auth.BcryptCost != 12 {
 		t.Fatalf("unexpected auth config: %+v", cfg.Auth)
 	}
+	if len(cfg.Security.ProviderCredentialKey) != 32 {
+		t.Fatalf("unexpected provider credential key length: %d", len(cfg.Security.ProviderCredentialKey))
+	}
 }
 
 // TestLoadOverrides 验证显式环境值会覆盖对应默认配置。
@@ -34,6 +37,7 @@ func TestLoadOverrides(t *testing.T) {
 	values := map[string]string{
 		"APP_ENV":                 "production",
 		"AUTH_JWT_SECRET":         "production-secret-with-at-least-32-bytes",
+		"PROVIDER_CREDENTIAL_KEY": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
 		"HTTP_ADDR":               "0.0.0.0:9000",
 		"HTTP_SHUTDOWN_TIMEOUT":   "15s",
 		"LOG_LEVEL":               "debug",
@@ -56,6 +60,9 @@ func TestLoadOverrides(t *testing.T) {
 	if cfg.Database.MaxOpenConns != 4 || cfg.Database.MaxIdleConns != 2 {
 		t.Fatalf("database overrides not applied: %+v", cfg.Database)
 	}
+	if string(cfg.Security.ProviderCredentialKey) != "abcdefghijklmnopqrstuvwxyz012345" {
+		t.Fatal("provider credential key was not decoded")
+	}
 }
 
 // TestLoadRequiresProductionJWTSecret 验证生产环境禁止使用开发默认 JWT 密钥。
@@ -68,8 +75,28 @@ func TestLoadRequiresProductionJWTSecret(t *testing.T) {
 		return "", false
 	})
 	// Assert：聚合错误必须包含 JWT 密钥字段。
-	if err == nil || !strings.Contains(err.Error(), "AUTH_JWT_SECRET") {
-		t.Fatalf("Load() error = %v, want production JWT secret error", err)
+	if err == nil ||
+		!strings.Contains(err.Error(), "AUTH_JWT_SECRET") ||
+		!strings.Contains(err.Error(), "PROVIDER_CREDENTIAL_KEY") {
+		t.Fatalf("Load() error = %v, want production secret errors", err)
+	}
+}
+
+// TestLoadRejectsInvalidProviderCredentialKey 验证凭据主密钥必须是 32 字节标准 Base64。
+func TestLoadRejectsInvalidProviderCredentialKey(t *testing.T) {
+	// Arrange：准备非法编码和错误长度两种主密钥。
+	for _, value := range []string{"not-base64", "c2hvcnQ="} {
+		// Act：加载包含错误主密钥的配置。
+		_, err := Load(func(key string) (string, bool) {
+			if key == "PROVIDER_CREDENTIAL_KEY" {
+				return value, true
+			}
+			return "", false
+		})
+		// Assert：错误只说明配置约束。
+		if err == nil || !strings.Contains(err.Error(), "PROVIDER_CREDENTIAL_KEY") {
+			t.Fatalf("Load() error = %v", err)
+		}
 	}
 }
 

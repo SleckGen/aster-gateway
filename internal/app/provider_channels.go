@@ -1,0 +1,177 @@
+package app
+
+import (
+	"errors"
+	"log/slog"
+	"net/http"
+	"strings"
+
+	"aster-gateway/internal/apierror"
+	"aster-gateway/internal/httpx"
+	"aster-gateway/internal/identity"
+	"aster-gateway/internal/provider"
+)
+
+// createProviderChannelRequest 是管理员创建上游渠道的请求。
+type createProviderChannelRequest struct {
+	// Name 是渠道显示名称。
+	Name string `json:"name"`
+	// Provider 是服务商协议类型。
+	Provider provider.Kind `json:"provider"`
+	// BaseURL 是上游 API 根地址。
+	BaseURL string `json:"base_url"`
+	// Credential 是只用于本次加密写入的上游凭据。
+	Credential string `json:"credential"`
+	// Status 是可选初始状态，空值默认为禁用。
+	Status provider.Status `json:"status"`
+}
+
+// providerChannelsResponse 包装公开渠道列表。
+type providerChannelsResponse struct {
+	// Data 是按稳定顺序返回的渠道集合。
+	Data []provider.Channel `json:"data"`
+}
+
+// updateProviderChannelStatusRequest 是管理员切换渠道状态的请求。
+type updateProviderChannelStatusRequest struct {
+	// Status 是目标启用或禁用状态。
+	Status provider.Status `json:"status"`
+}
+
+// rotateProviderCredentialRequest 是管理员轮换上游凭据的请求。
+type rotateProviderCredentialRequest struct {
+	// Credential 是只用于替换密文的新凭据。
+	Credential string `json:"credential"`
+}
+
+// registerProviderChannelRoutes 注册渠道创建、列表、启停和凭据轮换接口。
+func registerProviderChannelRoutes(
+	mux *http.ServeMux,
+	logger *slog.Logger,
+	identityService *identity.Service,
+	channelService *provider.Service,
+) {
+	// 1. 集合路由根据方法分派列表和创建操作。
+	mux.HandleFunc("/api/v1/admin/channels", func(w http.ResponseWriter, r *http.Request) {
+		switch r.Method {
+		case http.MethodGet:
+			authenticate(logger, identityService, requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
+				if channelService == nil {
+					httpx.WriteError(w, errors.New("provider channel service is unavailable"))
+					return
+				}
+				channels, err := channelService.List(r.Context())
+				if err != nil {
+					writeProviderChannelError(w, logger, err)
+					return
+				}
+				httpx.WriteJSON(w, http.StatusOK, providerChannelsResponse{Data: channels})
+			}))(w, r)
+		case http.MethodPost:
+			authenticate(logger, identityService, requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
+				if channelService == nil {
+					httpx.WriteError(w, errors.New("provider channel service is unavailable"))
+					return
+				}
+				// request 的凭据只在当前处理栈中短暂存在。
+				var request createProviderChannelRequest
+				if err := httpx.DecodeJSON(w, r, &request); err != nil {
+					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+					return
+				}
+				channel, err := channelService.Create(r.Context(), provider.CreateInput{
+					Name:       request.Name,
+					Provider:   request.Provider,
+					BaseURL:    request.BaseURL,
+					Credential: request.Credential,
+					Status:     request.Status,
+				})
+				if err != nil {
+					writeProviderChannelError(w, logger, err)
+					return
+				}
+				// 响应禁止缓存且只包含公开渠道元数据。
+				w.Header().Set("Cache-Control", "no-store")
+				httpx.WriteJSON(w, http.StatusCreated, channel)
+			}))(w, r)
+		default:
+			w.Header().Set("Allow", http.MethodGet+", "+http.MethodPost)
+			httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+		}
+	})
+
+	// 2. 成员路由解析固定 ID 和操作后缀。
+	mux.HandleFunc("/api/v1/admin/channels/", authenticate(logger, identityService,
+		requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
+			if channelService == nil {
+				httpx.WriteError(w, errors.New("provider channel service is unavailable"))
+				return
+			}
+			suffix := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/channels/")
+			parts := strings.Split(suffix, "/")
+			if len(parts) != 2 || parts[0] == "" {
+				httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
+				return
+			}
+			// status 使用 PATCH 并返回更新后的公开实体。
+			if parts[1] == "status" {
+				if r.Method != http.MethodPatch {
+					w.Header().Set("Allow", http.MethodPatch)
+					httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+					return
+				}
+				var request updateProviderChannelStatusRequest
+				if err := httpx.DecodeJSON(w, r, &request); err != nil {
+					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+					return
+				}
+				channel, err := channelService.SetStatus(r.Context(), parts[0], request.Status)
+				if err != nil {
+					writeProviderChannelError(w, logger, err)
+					return
+				}
+				httpx.WriteJSON(w, http.StatusOK, channel)
+				return
+			}
+			// credential 使用 PUT 幂等替换，不返回任何凭据内容。
+			if parts[1] == "credential" {
+				if r.Method != http.MethodPut {
+					w.Header().Set("Allow", http.MethodPut)
+					httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+					return
+				}
+				var request rotateProviderCredentialRequest
+				if err := httpx.DecodeJSON(w, r, &request); err != nil {
+					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+					return
+				}
+				if err := channelService.RotateCredential(r.Context(), parts[0], request.Credential); err != nil {
+					writeProviderChannelError(w, logger, err)
+					return
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+			httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
+		}),
+	))
+}
+
+// writeProviderChannelError 把渠道领域错误映射为稳定管理 API 契约。
+func writeProviderChannelError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	// validationErr 提取不包含凭据的安全校验消息。
+	var validationErr *provider.ValidationError
+	switch {
+	case errors.Is(err, provider.ErrChannelNotFound):
+		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
+	case errors.Is(err, provider.ErrNameConflict):
+		httpx.WriteError(w, apierror.New(http.StatusConflict, apierror.CodeChannelNameConflict, "provider channel name already exists"))
+	case errors.As(err, &validationErr):
+		httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, validationErr.Message))
+	default:
+		// 未知错误只记录安全错误链，领域实现不会把凭据拼入错误。
+		logger.Error("provider channel operation failed", "error", err)
+		httpx.WriteError(w, err)
+	}
+}

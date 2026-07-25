@@ -13,7 +13,9 @@ import (
 	"time"
 
 	"aster-gateway/internal/apitoken"
+	"aster-gateway/internal/credential"
 	"aster-gateway/internal/identity"
+	"aster-gateway/internal/provider"
 	"aster-gateway/internal/storage/sqlstore"
 	"golang.org/x/crypto/bcrypt"
 )
@@ -26,6 +28,10 @@ type authFixture struct {
 	service *identity.Service
 	// apiTokens 是下游令牌服务。
 	apiTokens *apitoken.Service
+	// providerChannels 是上游服务商渠道服务。
+	providerChannels *provider.Service
+	// logs 收集完整应用结构化日志以验证凭据不泄露。
+	logs *bytes.Buffer
 	// admin 是测试管理员。
 	admin identity.User
 	// operator 是测试操作员。
@@ -72,6 +78,14 @@ func newAuthFixture(t *testing.T) authFixture {
 	if err != nil {
 		t.Fatalf("new API token service: %v", err)
 	}
+	protector, err := credential.New([]byte("0123456789abcdef0123456789abcdef"), nil)
+	if err != nil {
+		t.Fatalf("new credential cipher: %v", err)
+	}
+	providerChannels, err := provider.NewService(database, protector)
+	if err != nil {
+		t.Fatalf("new provider channel service: %v", err)
+	}
 	// 3. 幂等引导管理员并创建一个操作员。
 	admin, created, err := service.BootstrapAdmin(ctx, "admin@example.com", "administrator-password")
 	if err != nil || !created {
@@ -86,15 +100,25 @@ func newAuthFixture(t *testing.T) authFixture {
 	}
 
 	// 4. 注入真实服务并返回可复用测试夹具。
-	logger := slog.New(slog.NewJSONHandler(&bytes.Buffer{}, nil))
+	logs := &bytes.Buffer{}
+	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	handler := NewHandler(Dependencies{
-		Info:      Info{Service: "aster-gateway", Version: "test"},
-		Logger:    logger,
-		Readiness: database,
-		Identity:  service,
-		APITokens: apiTokens,
+		Info:             Info{Service: "aster-gateway", Version: "test"},
+		Logger:           logger,
+		Readiness:        database,
+		Identity:         service,
+		APITokens:        apiTokens,
+		ProviderChannels: providerChannels,
 	})
-	return authFixture{handler: handler, service: service, apiTokens: apiTokens, admin: admin, operator: operator}
+	return authFixture{
+		handler:          handler,
+		service:          service,
+		apiTokens:        apiTokens,
+		providerChannels: providerChannels,
+		logs:             logs,
+		admin:            admin,
+		operator:         operator,
+	}
 }
 
 // TestLoginAndCurrentUser 验证登录成功、JWT 返回和当前用户接口脱敏。

@@ -14,8 +14,10 @@ import (
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/app"
 	"aster-gateway/internal/config"
+	"aster-gateway/internal/credential"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/logging"
+	"aster-gateway/internal/provider"
 	"aster-gateway/internal/storage/sqlstore"
 )
 
@@ -45,7 +47,7 @@ func main() {
 	}
 }
 
-// run 按依赖顺序组装数据库、身份、令牌和 HTTP 服务，并执行优雅关闭。
+// run 按依赖顺序组装数据库、身份、令牌、渠道和 HTTP 服务，并执行优雅关闭。
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	// 1. 创建数据库连接池并验证连通性。
 	store, err := sqlstore.Open(ctx, sqlstore.Options{
@@ -110,16 +112,26 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize API token service: %w", err)
 	}
+	// 7. 创建上游凭据加密器和服务商渠道领域服务。
+	credentialCipher, err := credential.New(cfg.Security.ProviderCredentialKey, nil)
+	if err != nil {
+		return fmt.Errorf("initialize provider credential security: %w", err)
+	}
+	providerChannelService, err := provider.NewService(store, credentialCipher)
+	if err != nil {
+		return fmt.Errorf("initialize provider channel service: %w", err)
+	}
 
-	// 7. 组装 HTTP 服务器、路由依赖和生命周期超时。
+	// 8. 组装 HTTP 服务器、路由依赖和生命周期超时。
 	server := &http.Server{
 		Addr: cfg.HTTP.Addr,
 		Handler: app.NewHandler(app.Dependencies{
-			Info:      app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
-			Logger:    logger,
-			Readiness: store,
-			Identity:  identityService,
-			APITokens: apiTokenService,
+			Info:             app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
+			Logger:           logger,
+			Readiness:        store,
+			Identity:         identityService,
+			APITokens:        apiTokenService,
+			ProviderChannels: providerChannelService,
 		}),
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
 		ReadTimeout:       cfg.HTTP.ReadTimeout,
@@ -129,13 +141,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	// serveErr 缓冲监听协程的唯一终止结果，避免关闭流程阻塞协程。
 	serveErr := make(chan error, 1)
-	// 8. 在独立协程中启动阻塞的 HTTP 监听。
+	// 9. 在独立协程中启动阻塞的 HTTP 监听。
 	go func() {
 		logger.Info("http server listening", "address", cfg.HTTP.Addr, "environment", cfg.App.Env, "version", cfg.App.Version)
 		serveErr <- server.ListenAndServe()
 	}()
 
-	// 9. 等待监听失败、服务器关闭或操作系统终止信号。
+	// 10. 等待监听失败、服务器关闭或操作系统终止信号。
 	select {
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -146,13 +158,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("shutdown requested")
 	}
 
-	// 10. 在独立超时上下文中停止接受新请求并等待活跃请求完成。
+	// 11. 在独立超时上下文中停止接受新请求并等待活跃请求完成。
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown HTTP server: %w", err)
 	}
-	// 11. 回收监听协程，并忽略正常的 ServerClosed 结果。
+	// 12. 回收监听协程，并忽略正常的 ServerClosed 结果。
 	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP during shutdown: %w", err)
 	}

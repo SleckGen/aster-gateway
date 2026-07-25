@@ -2,6 +2,7 @@
 package config
 
 import (
+	"encoding/base64"
 	"fmt"
 	"net"
 	"net/mail"
@@ -14,6 +15,9 @@ import (
 
 // defaultDevelopmentJWTSecret 是仅供非生产环境本地启动使用的默认 JWT 密钥。
 const defaultDevelopmentJWTSecret = "aster-gateway-development-secret-change-me"
+
+// defaultDevelopmentProviderCredentialKey 是仅供非生产环境使用的固定 Base64 主密钥。
+const defaultDevelopmentProviderCredentialKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
 
 // LookupFunc 抽象配置键查询函数，便于生产环境读取系统变量并在测试中注入数据。
 type LookupFunc func(string) (string, bool)
@@ -30,6 +34,8 @@ type Config struct {
 	Database Database
 	// Auth 保存后台认证和管理员引导配置。
 	Auth Auth
+	// Security 保存上游凭据加密等安全配置。
+	Security Security
 }
 
 // App 描述应用名称、版本和环境。
@@ -92,6 +98,12 @@ type Auth struct {
 	BootstrapAdminPassword string
 }
 
+// Security 描述上游服务商凭据保护配置。
+type Security struct {
+	// ProviderCredentialKey 是解码后的 32 字节 AES-256-GCM 主密钥。
+	ProviderCredentialKey []byte
+}
+
 // FromEnv 从当前进程环境变量加载并校验配置。
 func FromEnv() (Config, error) {
 	// 统一委托给可测试的 Load，避免出现两套解析逻辑。
@@ -145,6 +157,12 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 
 	// 2. 使用集中默认值构造完整配置，显式环境变量会覆盖对应字段。
+	credentialKeyValue := rawValue("PROVIDER_CREDENTIAL_KEY", defaultDevelopmentProviderCredentialKey)
+	credentialKey, credentialKeyErr := base64.StdEncoding.DecodeString(credentialKeyValue)
+	if credentialKeyErr != nil || len(credentialKey) != 32 {
+		issues = append(issues, "PROVIDER_CREDENTIAL_KEY must be standard Base64 encoding of exactly 32 bytes")
+		credentialKey = nil
+	}
 	cfg := Config{
 		App: App{
 			Name:    stringValue("APP_NAME", "aster-gateway"),
@@ -174,6 +192,7 @@ func Load(lookup LookupFunc) (Config, error) {
 			BootstrapAdminEmail:    stringValue("AUTH_BOOTSTRAP_ADMIN_EMAIL", ""),
 			BootstrapAdminPassword: rawValue("AUTH_BOOTSTRAP_ADMIN_PASSWORD", ""),
 		},
+		Security: Security{ProviderCredentialKey: credentialKey},
 	}
 
 	// 3. 校验应用身份和运行环境枚举。
@@ -214,6 +233,9 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	if cfg.App.Env == "production" && cfg.Auth.JWTSecret == defaultDevelopmentJWTSecret {
 		issues = append(issues, "AUTH_JWT_SECRET must be explicitly configured for production")
+	}
+	if cfg.App.Env == "production" && credentialKeyValue == defaultDevelopmentProviderCredentialKey {
+		issues = append(issues, "PROVIDER_CREDENTIAL_KEY must be explicitly configured for production")
 	}
 	if cfg.Auth.BcryptCost < 10 || cfg.Auth.BcryptCost > 14 {
 		issues = append(issues, "AUTH_BCRYPT_COST must be between 10 and 14")

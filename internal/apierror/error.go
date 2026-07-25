@@ -10,6 +10,10 @@ import (
 const (
 	// CodeEmailConflict 表示邮箱已经被其他用户占用。
 	CodeEmailConflict = "email_conflict"
+	// CodeChannelNameConflict 表示服务商渠道名称已经存在。
+	CodeChannelNameConflict = "channel_name_conflict"
+	// CodeChannelNotFound 表示指定的服务商渠道不存在。
+	CodeChannelNotFound = "channel_not_found"
 	// CodeForbidden 表示当前身份没有执行操作所需的角色权限。
 	CodeForbidden = "forbidden"
 	// CodeInternal 表示不应向客户端暴露细节的内部错误。

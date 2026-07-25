@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制和下游 API 令牌生命周期。模型服务商接入、智能路由和额度管理将在后续里程碑中逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌生命周期和上游服务商渠道加密存储。真实模型接口适配、智能路由和额度管理将在后续里程碑中逐步实现。
 
 ## 项目结构
 
@@ -11,9 +11,11 @@ cmd/server/       Go 服务进程入口
 internal/app/     HTTP 应用与接口契约
 internal/apitoken/ 下游 API 令牌生命周期
 internal/config/  环境配置加载与校验
+internal/credential/ 上游凭据认证加密
 internal/logging/ JSON 结构化日志
 internal/httpx/   HTTP JSON 响应工具
 internal/identity/ 用户、密码、JWT 与认证服务
+internal/provider/ 服务商渠道领域
 internal/storage/ 数据库连接与迁移
 frontend/         React 和 TypeScript 前端应用
 .github/          持续集成配置
@@ -64,6 +66,7 @@ curl http://127.0.0.1:8080/readyz
 | `AUTH_BCRYPT_COST` | `12` | bcrypt 密码哈希成本，允许 10 到 14 |
 | `AUTH_BOOTSTRAP_ADMIN_EMAIL` | 空 | 首位管理员邮箱，必须与密码同时配置 |
 | `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | 空 | 首位管理员密码，长度 12 到 72 字节 |
+| `PROVIDER_CREDENTIAL_KEY` | 开发环境专用值 | 标准 Base64 编码的 32 字节上游凭据主密钥，生产环境必须显式配置 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
 
@@ -73,6 +76,7 @@ curl http://127.0.0.1:8080/readyz
 $env:AUTH_BOOTSTRAP_ADMIN_EMAIL = "admin@example.com"
 $env:AUTH_BOOTSTRAP_ADMIN_PASSWORD = "replace-with-a-strong-password"
 $env:AUTH_JWT_SECRET = "replace-with-at-least-32-random-characters"
+$env:PROVIDER_CREDENTIAL_KEY = "<base64-encoded-32-random-bytes>"
 go run ./cmd/server
 ```
 
@@ -89,10 +93,16 @@ go run ./cmd/server
 | `GET` | `/api/v1/admin/api-tokens` | `admin` | 列出下游 API 令牌元数据 |
 | `POST` | `/api/v1/admin/api-tokens` | `admin` | 创建下游 API 令牌 |
 | `DELETE` | `/api/v1/admin/api-tokens/{id}` | `admin` | 幂等撤销下游 API 令牌 |
+| `GET` | `/api/v1/admin/channels` | `admin` | 列出服务商渠道公开元数据 |
+| `POST` | `/api/v1/admin/channels` | `admin` | 创建渠道并加密保存凭据 |
+| `PATCH` | `/api/v1/admin/channels/{id}/status` | `admin` | 启用或禁用渠道 |
+| `PUT` | `/api/v1/admin/channels/{id}/credential` | `admin` | 轮换渠道加密凭据 |
 
 受保护接口使用 `Authorization: Bearer <access_token>`。访问令牌是短期 JWT；服务会在每次请求中重新确认数据库用户仍处于启用状态。
 
 下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口只返回公开前缀、状态、过期时间和使用时间。请在创建后立即把完整令牌保存到安全的密钥管理系统。
+
+服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。新渠道默认禁用；Day 05 不会连接上游验证凭据，正式调用将在后续适配器里实现。
 
 ## 启动前端
 
@@ -134,6 +144,8 @@ make check
 - 登录、当前用户和管理员用户管理接口。
 - 下游 API 令牌创建、验证、列出、过期检查与幂等撤销。
 - API 令牌仅一次展示，数据库只保存不可逆摘要。
+- 服务商渠道创建、列表、启停和凭据轮换。
+- 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
 - React/TypeScript 运维界面基础。
 - Go 单元测试和静态检查。
 - 前端类型检查与生产构建。
@@ -142,7 +154,7 @@ make check
 
 ## 安全边界
 
-当前里程碑不包含任何模型服务商凭据，也不包含消费者账号池。已经实现的下游 API 令牌用于授权应用调用网关，不代表任何上游模型账户。后续集成只会接受模型服务商明确授权的凭据和访问方式。模型服务商密钥加密、调用审计和流量限制将在对应设计完成后实现。登录与令牌速率限制计划在 Day 14 完成；在此之前不要把服务直接暴露到不可信公网。
+当前里程碑允许管理员保存明确授权的模型服务商 API 凭据，但不会连接上游或发起模型调用，也不包含消费者账号池。已经实现的下游 API 令牌用于授权应用调用网关，不代表任何上游模型账户。主密钥轮换、调用审计和流量限制将在对应设计完成后实现。登录与令牌速率限制计划在 Day 14 完成；在此之前不要把服务直接暴露到不可信公网。
 
 ## 开发方式
 

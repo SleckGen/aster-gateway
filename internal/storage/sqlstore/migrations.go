@@ -56,6 +56,20 @@ var migrations = []migration{
 			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
 		)`,
 	},
+	{
+		version: 4,
+		name:    "create_provider_channels",
+		query: `CREATE TABLE provider_channels (
+			id TEXT PRIMARY KEY,
+			name TEXT NOT NULL UNIQUE COLLATE NOCASE,
+			provider TEXT NOT NULL,
+			base_url TEXT NOT NULL,
+			encrypted_credential TEXT NOT NULL,
+			status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+		)`,
+	},
 }
 
 // createMigrationsTable 创建用于记录已应用版本的元数据表。

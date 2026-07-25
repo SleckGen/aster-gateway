@@ -1,4 +1,4 @@
-// Package sqlstore 使用 database/sql 实现用户和 API 令牌持久化及迁移。
+// Package sqlstore 使用 database/sql 实现用户、令牌和服务商渠道持久化及迁移。
 package sqlstore
 
 import (

@@ -11,6 +11,7 @@ import (
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/identity"
+	"aster-gateway/internal/provider"
 )
 
 // Info 保存运行状态端点可以公开的应用构建信息。
@@ -39,6 +40,8 @@ type Dependencies struct {
 	Identity *identity.Service
 	// APITokens 提供下游 API 令牌管理能力。
 	APITokens *apitoken.Service
+	// ProviderChannels 提供上游服务商渠道管理能力。
+	ProviderChannels *provider.Service
 }
 
 // healthResponse 是存活检查的公开响应。
@@ -89,9 +92,10 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		}
 		httpx.WriteJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
 	}))
-	// 3. 注册身份和 API 令牌管理路由。
+	// 3. 注册身份、API 令牌和服务商渠道管理路由。
 	registerIdentityRoutes(mux, logger, dependencies.Identity)
 	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
+	registerProviderChannelRoutes(mux, logger, dependencies.Identity, dependencies.ProviderChannels)
 	// 4. 最后注册兜底 404，确保错误契约统一。
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
