@@ -10,6 +10,7 @@ import (
 	"os/signal"
 	"syscall"
 
+	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/app"
 	"aster-gateway/internal/config"
 	"aster-gateway/internal/identity"
@@ -89,6 +90,10 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 			logger.Info("administrator bootstrapped", "user_id", admin.ID, "email", admin.Email)
 		}
 	}
+	apiTokenService, err := apitoken.NewService(store, apitoken.Options{})
+	if err != nil {
+		return fmt.Errorf("initialize API token service: %w", err)
+	}
 
 	server := &http.Server{
 		Addr: cfg.HTTP.Addr,
@@ -97,6 +102,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 			Logger:    logger,
 			Readiness: store,
 			Identity:  identityService,
+			APITokens: apiTokenService,
 		}),
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
 		ReadTimeout:       cfg.HTTP.ReadTimeout,

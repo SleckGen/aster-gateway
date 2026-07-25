@@ -12,7 +12,7 @@ type HealthState =
   | { phase: 'offline' }
 
 const milestones = [
-  { label: 'Identity foundation', detail: 'Admin authentication, JWT, and role boundaries', state: 'active' },
+  { label: 'Client access', detail: 'One-time API tokens with verification and revocation', state: 'active' },
   { label: 'Provider fabric', detail: 'Authorized upstream integrations', state: 'queued' },
   { label: 'Policy engine', detail: 'Routing, quota, and traffic controls', state: 'queued' },
 ]
@@ -48,7 +48,7 @@ export function App() {
           <span className="brand-mark">AG</span>
           <span>Aster Gateway</span>
         </a>
-        <span className="day-chip">Day 03 · Identity</span>
+        <span className="day-chip">Day 04 · API Tokens</span>
       </nav>
 
       <section className="hero" id="top">

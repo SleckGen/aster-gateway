@@ -7,6 +7,7 @@ import (
 	"net/http"
 
 	"aster-gateway/internal/apierror"
+	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/identity"
 )
@@ -26,6 +27,7 @@ type Dependencies struct {
 	Logger    *slog.Logger
 	Readiness Readiness
 	Identity  *identity.Service
+	APITokens *apitoken.Service
 }
 
 type healthResponse struct {
@@ -67,6 +69,7 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		httpx.WriteJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
 	}))
 	registerIdentityRoutes(mux, logger, dependencies.Identity)
+	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})

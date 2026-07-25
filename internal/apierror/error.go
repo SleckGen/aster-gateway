@@ -6,15 +6,17 @@ import (
 )
 
 const (
-	CodeEmailConflict      = "email_conflict"
-	CodeForbidden          = "forbidden"
-	CodeInternal           = "internal_error"
-	CodeInvalidCredentials = "invalid_credentials"
-	CodeInvalidRequest     = "invalid_request"
-	CodeMethodNotAllowed   = "method_not_allowed"
-	CodeNotReady           = "service_not_ready"
-	CodeRouteNotFound      = "route_not_found"
-	CodeUnauthorized       = "unauthorized"
+	CodeEmailConflict         = "email_conflict"
+	CodeForbidden             = "forbidden"
+	CodeInternal              = "internal_error"
+	CodeInvalidCredentials    = "invalid_credentials"
+	CodeInvalidRequest        = "invalid_request"
+	CodeMethodNotAllowed      = "method_not_allowed"
+	CodeNotReady              = "service_not_ready"
+	CodeRouteNotFound         = "route_not_found"
+	CodeTokenNotFound         = "api_token_not_found"
+	CodeTokenOwnerUnavailable = "token_owner_unavailable"
+	CodeUnauthorized          = "unauthorized"
 )
 
 // Error carries an HTTP status and a stable public error contract.

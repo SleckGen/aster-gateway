@@ -12,16 +12,18 @@ import (
 	"testing"
 	"time"
 
+	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/storage/sqlstore"
 	"golang.org/x/crypto/bcrypt"
 )
 
 type authFixture struct {
-	handler  http.Handler
-	service  *identity.Service
-	admin    identity.User
-	operator identity.User
+	handler   http.Handler
+	service   *identity.Service
+	apiTokens *apitoken.Service
+	admin     identity.User
+	operator  identity.User
 }
 
 func newAuthFixture(t *testing.T) authFixture {
@@ -56,6 +58,10 @@ func newAuthFixture(t *testing.T) authFixture {
 	if err != nil {
 		t.Fatalf("new service: %v", err)
 	}
+	apiTokens, err := apitoken.NewService(database, apitoken.Options{})
+	if err != nil {
+		t.Fatalf("new API token service: %v", err)
+	}
 	admin, created, err := service.BootstrapAdmin(ctx, "admin@example.com", "administrator-password")
 	if err != nil || !created {
 		t.Fatalf("bootstrap admin = %+v, %t, %v", admin, created, err)
@@ -74,8 +80,9 @@ func newAuthFixture(t *testing.T) authFixture {
 		Logger:    logger,
 		Readiness: database,
 		Identity:  service,
+		APITokens: apiTokens,
 	})
-	return authFixture{handler: handler, service: service, admin: admin, operator: operator}
+	return authFixture{handler: handler, service: service, apiTokens: apiTokens, admin: admin, operator: operator}
 }
 
 func TestLoginAndCurrentUser(t *testing.T) {

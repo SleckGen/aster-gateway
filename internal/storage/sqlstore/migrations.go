@@ -34,6 +34,23 @@ var migrations = []migration{
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
 	},
+	{
+		version: 3,
+		name:    "create_api_tokens",
+		query: `CREATE TABLE api_tokens (
+			id TEXT PRIMARY KEY,
+			user_id TEXT NOT NULL,
+			name TEXT NOT NULL,
+			prefix TEXT NOT NULL,
+			secret_hash TEXT NOT NULL,
+			status TEXT NOT NULL CHECK (status IN ('active', 'revoked')),
+			expires_at TIMESTAMP NULL,
+			last_used_at TIMESTAMP NULL,
+			created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+			revoked_at TIMESTAMP NULL,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE CASCADE
+		)`,
+	},
 }
 
 const createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (
