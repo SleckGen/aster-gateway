@@ -91,6 +91,45 @@ func (s *Store) ProviderChannelByID(ctx context.Context, id string) (provider.Ch
 	return scanProviderChannel(row)
 }
 
+// SoleActiveProviderChannel 返回指定服务商唯一的启用渠道。
+func (s *Store) SoleActiveProviderChannel(ctx context.Context, kind provider.Kind) (provider.Channel, error) {
+	// 1. 单条查询最多读取两个候选，既建立一致快照也能识别歧义。
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT `+providerChannelColumns+`
+		FROM provider_channels
+		WHERE provider = ? AND status = ?
+		ORDER BY created_at ASC, id ASC
+		LIMIT 2
+	`, kind, provider.StatusActive)
+	if err != nil {
+		return provider.Channel{}, fmt.Errorf("query active provider channels: %w", err)
+	}
+	defer rows.Close()
+
+	// candidates 最多保存两个带密文的内部渠道，不会进入公开序列化。
+	candidates := make([]provider.Channel, 0, 2)
+	for rows.Next() {
+		channel, err := scanProviderChannel(rows)
+		if err != nil {
+			return provider.Channel{}, err
+		}
+		candidates = append(candidates, channel)
+	}
+	if err := rows.Err(); err != nil {
+		return provider.Channel{}, fmt.Errorf("iterate active provider channels: %w", err)
+	}
+
+	// 2. 只有唯一候选可以离开仓储层，避免隐式选择任意渠道。
+	switch len(candidates) {
+	case 0:
+		return provider.Channel{}, provider.ErrNoActiveChannel
+	case 1:
+		return candidates[0], nil
+	default:
+		return provider.Channel{}, provider.ErrAmbiguousActiveChannels
+	}
+}
+
 // UpdateProviderChannelStatus 更新渠道状态和修改时间。
 func (s *Store) UpdateProviderChannelStatus(ctx context.Context, id string, status provider.Status) (provider.Channel, error) {
 	// 1. 单条参数化语句完成状态更新。

@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储和 OpenAI 官方模型发现。模型请求转发、智能路由和额度管理将在后续里程碑中逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现和非流式 Chat Completions 转发。智能路由、流式响应和额度管理将在后续能力设计完成后逐步实现。
 
 ## 项目结构
 
@@ -68,7 +68,7 @@ curl http://127.0.0.1:8080/readyz
 | `AUTH_BOOTSTRAP_ADMIN_EMAIL` | 空 | 首位管理员邮箱，必须与密码同时配置 |
 | `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | 空 | 首位管理员密码，长度 12 到 72 字节 |
 | `PROVIDER_CREDENTIAL_KEY` | 开发环境专用值 | 标准 Base64 编码的 32 字节上游凭据主密钥，生产环境必须显式配置 |
-| `PROVIDER_REQUEST_TIMEOUT` | `15s` | 单次模型服务商 HTTP 请求总超时，允许 1 秒到 2 分钟 |
+| `PROVIDER_REQUEST_TIMEOUT` | `15s` | 单次模型发现或非流式生成请求的总超时，允许 1 秒到 2 分钟 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
 
@@ -125,6 +125,54 @@ docker run --rm -p 8080:8080 \
 
 启用的 `openai` 渠道可以通过模型发现接口调用官方 `GET /models`。请求使用 Bearer API Key、受配置超时限制并拒绝重定向；返回模型以当前渠道凭据实际可访问的集合为准，不硬编码“最新模型”。模型发现结果不会写入数据库。
 
+## 模型调用接口
+
+| 方法 | 路径 | 权限 | 作用 |
+| --- | --- | --- | --- |
+| `POST` | `/v1/chat/completions` | 下游 API Token | 转发非流式 OpenAI Chat Completions 请求 |
+
+调用方使用创建时一次性返回的 `ag_...` 令牌作为 Bearer API Key。为了在路由策略尚未启用时保持结果确定，数据库中必须恰好存在一个状态为 `active` 的 `openai` 渠道；没有启用渠道或同时启用了多个渠道都会返回 `503 provider_unavailable`，服务不会静默选择任意渠道。
+
+```bash
+curl http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer <ag-api-token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4.1-mini",
+    "messages": [
+      {
+        "role": "user",
+        "content": "请用一句话介绍 Aster Gateway"
+      }
+    ]
+  }'
+```
+
+当前转发契约：
+
+- `stream` 可以省略或设为 `false`；`stream: true` 会在访问上游前返回 `400`。
+- 单个请求体上限为 16 MiB，适用于文本、工具定义和限额内的内联多模态内容。
+- `tools`、`tool_choice`、多模态 `content`、结构化输出和其他官方扩展字段会以原始 JSON 语义转发。
+- 网关不执行工具、不下载媒体，也不把请求正文写入日志。
+- 成功响应经过 16 MiB 大小限制和最低 `chat.completion` 契约校验后完整返回，未知字段不会因固定 DTO 被删除。
+- 每个请求最多调用上游一次；当前不会自动重试，避免重复生成和重复计费。
+- 成功与错误响应都设置 `Cache-Control: no-store`。
+
+常见错误：
+
+| HTTP | code | 说明 |
+| ---: | --- | --- |
+| `401` | `invalid_api_key` | 下游 API Token 缺失、无效、过期或已撤销 |
+| `400` | `invalid_request` / `unsupported_value` | 请求字段不合法或要求流式响应 |
+| `413` | `request_too_large` | 请求正文超过 16 MiB |
+| `503` | `provider_unavailable` | 没有唯一启用的 OpenAI 渠道 |
+| `400` | `provider_rejected_request` | 上游拒绝模型或调用参数 |
+| `429` | `provider_rate_limited` | 上游触发限流 |
+| `502` | `provider_authentication_failed` / `provider_unavailable` | 上游凭据或服务异常 |
+| `504` | `provider_timeout` | 上游请求超过配置时限 |
+
+请求格式以 [OpenAI Chat Completions 官方接口](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 为依据。Aster Gateway 只使用管理员明确配置的服务商 API Key，不支持消费者 ChatGPT 账号转换或账号池。
+
 ## 启动前端
 
 ```bash
@@ -170,6 +218,10 @@ make check
 - 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
 - OpenAI 官方 API Key 鉴权和实时模型发现。
 - 上游超时、限流、认证、不可用及异常响应的稳定错误映射。
+- 使用下游 API Token 的非流式 Chat Completions 公共接口。
+- 工具调用、多模态内容、结构化输出和未来 JSON 字段透明转发。
+- 唯一启用渠道的确定性选择和上下游 Bearer 凭据隔离。
+- 请求与成功响应大小限制、非流式守卫和 OpenAI 形状错误响应。
 - React/TypeScript 运维界面基础。
 - Go 单元测试和静态检查。
 - 前端类型检查与生产构建。
@@ -178,7 +230,7 @@ make check
 
 ## 安全边界
 
-当前里程碑允许管理员保存明确授权的模型服务商 API 凭据，并仅在管理员主动发现模型时连接 OpenAI 官方接口；尚不转发任何生成请求，也不包含消费者账号池。已经实现的下游 API 令牌用于授权应用调用网关，不代表任何上游模型账户。主密钥轮换、完整 SSRF 防护、调用审计和流量限制将在对应设计完成后实现。登录与令牌速率限制计划在 Day 14 完成；在此之前不要把服务直接暴露到不可信公网。
+当前能力允许管理员保存明确授权的模型服务商 API 凭据，并通过下游 API Token 发起非流式 Chat Completions 请求；不包含消费者账号转换或账号池。下游 API Token 只授权应用调用网关，不代表任何上游模型账户。上游凭据只在请求生命周期内解密，并替换下游 Authorization 后发送。主密钥轮换、完整 SSRF 防护、调用审计、流式响应和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
 
 ## 开发方式
 

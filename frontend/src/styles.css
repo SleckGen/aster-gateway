@@ -76,7 +76,7 @@ a {
   box-shadow: 0 12px 40px rgba(32, 210, 180, 0.1);
 }
 
-.day-chip,
+.capability-chip,
 .eyebrow,
 .section-heading > span {
   color: #8ca5ba;
@@ -85,7 +85,7 @@ a {
   letter-spacing: 0.15em;
 }
 
-.day-chip {
+.capability-chip {
   padding: 8px 12px;
   border: 1px solid rgba(185, 213, 235, 0.15);
   border-radius: 999px;
@@ -254,7 +254,7 @@ footer {
     width: min(100% - 28px, 1180px);
   }
 
-  .day-chip {
+  .capability-chip {
     display: none;
   }
 

@@ -41,7 +41,7 @@ func (failingReadCloser) Close() error {
 func TestListModelsSendsOfficialRequestAndNormalizesResponse(t *testing.T) {
 	// Arrange：启动只接受正确方法、路径和请求头的模拟上游。
 	credential := "test-openai-api-key"
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		if r.Method != http.MethodGet || r.URL.Path != "/v1/models" || r.URL.RawQuery != "" {
 			t.Errorf("request = %s %s", r.Method, r.URL.String())
 		}
@@ -82,7 +82,7 @@ func TestListModelsSendsOfficialRequestAndNormalizesResponse(t *testing.T) {
 // TestListModelsAcceptsEmptyList 验证官方空模型数组是合法结果。
 func TestListModelsAcceptsEmptyList(t *testing.T) {
 	// Arrange：返回合法空列表。
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 	}))
 	t.Cleanup(server.Close)
@@ -117,7 +117,7 @@ func TestListModelsClassifiesUpstreamErrorsWithoutLeakingBody(t *testing.T) {
 	for _, test := range tests {
 		t.Run(http.StatusText(test.status), func(t *testing.T) {
 			secretMessage := "sensitive upstream body detail"
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				w.Header().Set("x-request-id", "req_test-123")
 				w.WriteHeader(test.status)
 				_, _ = w.Write([]byte(`{"error":{"message":"` + secretMessage + `","type":"invalid_request_error","code":"invalid_api_key"}}`))
@@ -165,7 +165,7 @@ func TestListModelsRejectsInvalidResponses(t *testing.T) {
 	// 逐项启动隔离的模拟服务。
 	for name, response := range responses {
 		t.Run(name, func(t *testing.T) {
-			server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+			server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 				_, _ = w.Write([]byte(response))
 			}))
 			t.Cleanup(server.Close)
@@ -186,12 +186,14 @@ func TestListModelsRejectsInvalidResponses(t *testing.T) {
 // TestListModelsClassifiesTimeout 验证客户端总超时映射。
 func TestListModelsClassifiesTimeout(t *testing.T) {
 	// Arrange：模拟上游在客户端时限后才响应。
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		time.Sleep(50 * time.Millisecond)
 		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 	}))
 	t.Cleanup(server.Close)
-	client, err := NewClient(NewHTTPClient(10*time.Millisecond), "aster-gateway/test")
+	httpClient := NewHTTPClient(10 * time.Millisecond)
+	httpClient.Transport = server.Client().Transport
+	client, err := NewClient(httpClient, "aster-gateway/test")
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -206,7 +208,7 @@ func TestListModelsClassifiesTimeout(t *testing.T) {
 // TestListModelsClassifiesResponseBodyTimeout 验证收到成功响应头后的正文超时映射。
 func TestListModelsClassifiesResponseBodyTimeout(t *testing.T) {
 	// Arrange：立即提交 200 响应头，随后让正文读取超过客户端总时限。
-	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+	server := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
 		w.WriteHeader(http.StatusOK)
 		if flusher, ok := w.(http.Flusher); ok {
 			flusher.Flush()
@@ -215,7 +217,9 @@ func TestListModelsClassifiesResponseBodyTimeout(t *testing.T) {
 		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
 	}))
 	t.Cleanup(server.Close)
-	client, err := NewClient(NewHTTPClient(10*time.Millisecond), "aster-gateway/test")
+	httpClient := NewHTTPClient(10 * time.Millisecond)
+	httpClient.Transport = server.Client().Transport
+	client, err := NewClient(httpClient, "aster-gateway/test")
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -269,6 +273,7 @@ func TestListModelsRejectsUnsafeBaseURLBeforeSending(t *testing.T) {
 
 	// Act / Assert：空查询标记和空主机名在设置 Authorization 前被拒绝。
 	for _, baseURL := range []string{
+		"http://api.openai.com/v1",
 		"https://api.openai.com/v1?",
 		"https://:443/v1",
 	} {
@@ -290,16 +295,18 @@ func TestHTTPClientRejectsRedirectWithoutForwardingAuthorization(t *testing.T) {
 	// Arrange：目标服务记录是否收到任何请求或 Authorization。
 	var targetCalls atomic.Int32
 	var targetAuthorization atomic.Value
-	target := httptest.NewServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
+	target := httptest.NewTLSServer(http.HandlerFunc(func(_ http.ResponseWriter, r *http.Request) {
 		targetCalls.Add(1)
 		targetAuthorization.Store(r.Header.Get("Authorization"))
 	}))
 	t.Cleanup(target.Close)
-	source := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+	source := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		http.Redirect(w, r, target.URL, http.StatusFound)
 	}))
 	t.Cleanup(source.Close)
-	client, err := NewClient(NewHTTPClient(time.Second), "aster-gateway/test")
+	httpClient := NewHTTPClient(time.Second)
+	httpClient.Transport = source.Client().Transport
+	client, err := NewClient(httpClient, "aster-gateway/test")
 	if err != nil {
 		t.Fatalf("NewClient() error = %v", err)
 	}
@@ -331,7 +338,7 @@ func TestNewClientRejectsInvalidDependencies(t *testing.T) {
 
 // resolvedChannel 构造适配器测试使用的启用 OpenAI 渠道。
 func resolvedChannel(baseURL, credential string) provider.ResolvedChannel {
-	// 测试绕过 Day 05 HTTPS 创建校验，以便使用本地 httptest 服务。
+	// 测试直接构造已经通过领域校验的内部渠道。
 	return provider.ResolvedChannel{
 		Channel: provider.Channel{
 			ID:       "00112233445566778899aabbccddeeff",

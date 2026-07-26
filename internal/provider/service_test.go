@@ -52,6 +52,29 @@ func (s *memoryStore) ProviderChannelByID(_ context.Context, id string) (Channel
 	return channel, nil
 }
 
+// SoleActiveProviderChannel 返回测试内存中指定服务商唯一的启用渠道。
+func (s *memoryStore) SoleActiveProviderChannel(_ context.Context, kind Kind) (Channel, error) {
+	// candidates 只收集匹配服务商且已经启用的渠道。
+	candidates := make([]Channel, 0, 2)
+	for _, channel := range s.channels {
+		if channel.Provider == kind && channel.Status == StatusActive {
+			candidates = append(candidates, channel)
+			if len(candidates) == 2 {
+				break
+			}
+		}
+	}
+	// 与 SQL 仓储保持相同的无候选、唯一和歧义语义。
+	switch len(candidates) {
+	case 0:
+		return Channel{}, ErrNoActiveChannel
+	case 1:
+		return candidates[0], nil
+	default:
+		return Channel{}, ErrAmbiguousActiveChannels
+	}
+}
+
 // UpdateProviderChannelStatus 更新测试渠道状态。
 func (s *memoryStore) UpdateProviderChannelStatus(_ context.Context, id string, status Status) (Channel, error) {
 	// 复用查询语义区分不存在渠道。
@@ -122,6 +145,10 @@ func TestServiceCredentialLifecycle(t *testing.T) {
 	if err != nil || resolved.Credential != first {
 		t.Fatalf("Resolve() = %+v, %v", resolved.Channel, err)
 	}
+	sole, err := service.ResolveSoleActive(context.Background(), KindOpenAI)
+	if err != nil || sole.Channel.ID != created.ID || sole.Credential != first {
+		t.Fatalf("ResolveSoleActive() = %+v, %v", sole.Channel, err)
+	}
 	second := "test-provider-secret-second"
 	oldEnvelope := store.channels[created.ID].EncryptedCredential
 	if err := service.RotateCredential(context.Background(), created.ID, second); err != nil {
@@ -134,6 +161,44 @@ func TestServiceCredentialLifecycle(t *testing.T) {
 		resolved.Credential != second ||
 		store.channels[created.ID].EncryptedCredential == oldEnvelope {
 		t.Fatalf("rotated Resolve() = %+v, %v", resolved.Channel, err)
+	}
+}
+
+// TestServiceResolveSoleActiveRejectsMissingAndAmbiguousChannels 验证确定性渠道选择边界。
+func TestServiceResolveSoleActiveRejectsMissingAndAmbiguousChannels(t *testing.T) {
+	// Arrange：创建真实凭据保护器和空内存仓储。
+	protector, err := credential.New([]byte("0123456789abcdef0123456789abcdef"), nil)
+	if err != nil {
+		t.Fatalf("credential.New() error = %v", err)
+	}
+	store := &memoryStore{channels: make(map[string]Channel)}
+	service, err := NewService(store, protector)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	// Act / Assert：没有启用渠道时返回稳定错误。
+	if _, err := service.ResolveSoleActive(context.Background(), KindOpenAI); !errors.Is(err, ErrNoActiveChannel) {
+		t.Fatalf("empty ResolveSoleActive() error = %v", err)
+	}
+
+	// Act：创建两个启用渠道。
+	for _, name := range []string{"OpenAI primary", "OpenAI secondary"} {
+		_, err := service.Create(context.Background(), CreateInput{
+			Name:       name,
+			Provider:   KindOpenAI,
+			BaseURL:    "https://api.openai.com/v1",
+			Credential: "test-provider-secret-" + name,
+			Status:     StatusActive,
+		})
+		if err != nil {
+			t.Fatalf("Create(%q) error = %v", name, err)
+		}
+	}
+
+	// Assert：多个候选返回歧义错误且不会任意选择。
+	if _, err := service.ResolveSoleActive(context.Background(), KindOpenAI); !errors.Is(err, ErrAmbiguousActiveChannels) {
+		t.Fatalf("ambiguous ResolveSoleActive() error = %v", err)
 	}
 }
 

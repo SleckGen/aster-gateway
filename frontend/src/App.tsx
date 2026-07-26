@@ -13,7 +13,11 @@ type HealthState =
 
 const milestones = [
   { label: 'Client access', detail: 'One-time API tokens with verification and revocation', state: 'active' },
-  { label: 'Provider fabric', detail: 'Encrypted channels with live model discovery', state: 'active' },
+  {
+    label: 'Provider fabric',
+    detail: 'Encrypted channels, live discovery, and non-streaming chat completions',
+    state: 'active',
+  },
   { label: 'Policy engine', detail: 'Routing, quota, and traffic controls', state: 'queued' },
 ]
 
@@ -48,7 +52,7 @@ export function App() {
           <span className="brand-mark">AG</span>
           <span>Aster Gateway</span>
         </a>
-        <span className="day-chip">Day 06 · Model Discovery</span>
+        <span className="capability-chip">NON-STREAMING CHAT RELAY · READY</span>
       </nav>
 
       <section className="hero" id="top">

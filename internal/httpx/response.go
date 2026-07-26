@@ -30,6 +30,15 @@ func WriteJSON(w http.ResponseWriter, status int, value any) {
 	_ = json.NewEncoder(w).Encode(value)
 }
 
+// WriteRawJSON 写入已经完成协议校验的原始 JSON 响应。
+func WriteRawJSON(w http.ResponseWriter, status int, body []byte) {
+	// 1. 在提交状态前声明 UTF-8 JSON，调用方负责设置缓存策略。
+	w.Header().Set("Content-Type", "application/json; charset=utf-8")
+	w.WriteHeader(status)
+	// 2. 正文已经在上游边界完整缓冲并校验，因此可以一次性写入。
+	_, _ = w.Write(body)
+}
+
 // WriteError 仅序列化错误的公开部分，未知错误会被自动脱敏。
 func WriteError(w http.ResponseWriter, err error) {
 	// 1. 将领域错误或未知错误转换为稳定的公开三元组。

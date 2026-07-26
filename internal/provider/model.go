@@ -93,6 +93,10 @@ var (
 	ErrNameConflict = errors.New("provider channel name already exists")
 	// ErrChannelDisabled 表示禁用渠道不能解析为可调用配置。
 	ErrChannelDisabled = errors.New("provider channel is disabled")
+	// ErrNoActiveChannel 表示当前服务商没有启用的可调用渠道。
+	ErrNoActiveChannel = errors.New("no active provider channel")
+	// ErrAmbiguousActiveChannels 表示多个启用渠道需要由后续路由策略选择。
+	ErrAmbiguousActiveChannels = errors.New("multiple active provider channels")
 )
 
 // ValidationError 表示渠道输入不符合领域约束。
@@ -123,6 +127,8 @@ type Store interface {
 	ListProviderChannels(context.Context) ([]Channel, error)
 	// ProviderChannelByID 按 ID 返回一个渠道及其密文。
 	ProviderChannelByID(context.Context, string) (Channel, error)
+	// SoleActiveProviderChannel 返回指定服务商唯一的启用渠道。
+	SoleActiveProviderChannel(context.Context, Kind) (Channel, error)
 	// UpdateProviderChannelStatus 更新渠道启停状态。
 	UpdateProviderChannelStatus(context.Context, string, Status) (Channel, error)
 	// UpdateProviderChannelCredential 原子替换渠道认证密文。

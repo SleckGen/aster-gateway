@@ -43,7 +43,7 @@ type Dependencies struct {
 	APITokens *apitoken.Service
 	// ProviderChannels 提供上游服务商渠道管理能力。
 	ProviderChannels *provider.Service
-	// OpenAI 提供官方 OpenAI 模型发现能力。
+	// OpenAI 提供官方 OpenAI 模型发现和非流式聊天能力。
 	OpenAI *openaiupstream.Client
 }
 
@@ -99,13 +99,15 @@ func NewHandler(dependencies Dependencies) http.Handler {
 	registerIdentityRoutes(mux, logger, dependencies.Identity)
 	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
 	registerProviderChannelRoutes(mux, logger, dependencies.Identity, dependencies.ProviderChannels, dependencies.OpenAI)
-	// 4. 最后注册兜底 404，确保错误契约统一。
+	// 4. 注册使用下游 API Token 的公共模型调用接口。
+	registerChatCompletionRoutes(mux, logger, dependencies.APITokens, dependencies.ProviderChannels, dependencies.OpenAI)
+	// 5. 最后注册兜底 404，确保管理接口错误契约统一。
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})
 
-	// 5. 用访问日志包装完整路由树。
-	return accessLog(logger, mux)
+	// 6. 先应用访问日志，再让正文限制包装保留底层 net/http 连接控制能力。
+	return limitChatCompletionBody(accessLog(logger, mux))
 }
 
 // method 把单个 HTTP 方法约束包装为可复用的 HandlerFunc。

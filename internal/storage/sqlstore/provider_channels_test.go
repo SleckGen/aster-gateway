@@ -74,6 +74,23 @@ func TestProviderChannelPersistence(t *testing.T) {
 	if err != nil || updated.Status != provider.StatusActive {
 		t.Fatalf("UpdateProviderChannelStatus() = %+v, %v", updated, err)
 	}
+	sole, err := store.SoleActiveProviderChannel(ctx, provider.KindOpenAI)
+	if err != nil || sole.ID != channel.ID {
+		t.Fatalf("SoleActiveProviderChannel() = %+v, %v", sole, err)
+	}
+	if _, err := store.UpdateProviderChannelStatus(
+		ctx,
+		"0123456789abcdef0123456789abcdef",
+		provider.StatusActive,
+	); err != nil {
+		t.Fatalf("enable second channel: %v", err)
+	}
+	if _, err := store.SoleActiveProviderChannel(
+		ctx,
+		provider.KindOpenAI,
+	); !errors.Is(err, provider.ErrAmbiguousActiveChannels) {
+		t.Fatalf("ambiguous SoleActiveProviderChannel() error = %v", err)
+	}
 	if err := store.UpdateProviderChannelCredential(ctx, channel.ID, "v1.rotated"); err != nil {
 		t.Fatalf("UpdateProviderChannelCredential() error = %v", err)
 	}

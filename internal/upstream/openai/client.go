@@ -210,10 +210,16 @@ func readLimited(source io.Reader, limit int64) ([]byte, error) {
 
 // modelsEndpoint 使用 URL 结构追加模型路径，并拒绝可能改变路径语义的查询或片段。
 func modelsEndpoint(baseURL string) (string, error) {
-	// 1. 即使渠道来自内部服务，也在发送凭据前再次验证 URL 结构。
+	// 统一委托给通用官方 API 端点构造器。
+	return apiEndpoint(baseURL, "models")
+}
+
+// apiEndpoint 使用受信根地址和固定相对路径构造官方 API 端点。
+func apiEndpoint(baseURL, relativePath string) (string, error) {
+	// 1. 即使渠道来自内部服务，也在发送凭据前再次验证 URL 结构和固定路径。
 	parsed, err := url.Parse(baseURL)
 	if err != nil ||
-		parsed.Scheme == "" ||
+		parsed.Scheme != "https" ||
 		parsed.Hostname() == "" ||
 		parsed.User != nil ||
 		parsed.ForceQuery ||
@@ -221,8 +227,8 @@ func modelsEndpoint(baseURL string) (string, error) {
 		parsed.Fragment != "" {
 		return "", errors.New("invalid OpenAI base URL")
 	}
-	// 2. JoinPath 在路径层追加 models，避免字符串拼接把路径写入查询部分。
-	return parsed.JoinPath("models").String(), nil
+	// 2. JoinPath 在路径层追加固定相对路径，避免字符串拼接改变查询或片段。
+	return parsed.JoinPath(relativePath).String(), nil
 }
 
 // classifyBodyReadError 把成功响应正文读取失败转换为稳定上游错误分类。

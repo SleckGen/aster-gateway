@@ -136,7 +136,28 @@ func (s *Service) Resolve(ctx context.Context, id string) (ResolvedChannel, erro
 	if channel.Status != StatusActive {
 		return ResolvedChannel{}, ErrChannelDisabled
 	}
-	// 3. 验证密文完整性和渠道上下文绑定。
+	// 3. 委托统一解密边界构造只供当前调用使用的渠道。
+	return s.resolveCredential(channel)
+}
+
+// ResolveSoleActive 读取并解密指定服务商唯一的启用渠道。
+func (s *Service) ResolveSoleActive(ctx context.Context, kind Kind) (ResolvedChannel, error) {
+	// 1. 非法服务商类型不能进入仓储查询。
+	if !kind.Valid() {
+		return ResolvedChannel{}, ErrNoActiveChannel
+	}
+	// 2. 仓储使用单条语句区分没有、唯一和多个启用渠道。
+	channel, err := s.store.SoleActiveProviderChannel(ctx, kind)
+	if err != nil {
+		return ResolvedChannel{}, fmt.Errorf("load sole active provider channel: %w", err)
+	}
+	// 3. 只在渠道唯一后解密，歧义场景不会暴露任何明文凭据。
+	return s.resolveCredential(channel)
+}
+
+// resolveCredential 验证渠道密文并构造请求生命周期内的可调用渠道。
+func (s *Service) resolveCredential(channel Channel) (ResolvedChannel, error) {
+	// 验证密文完整性和渠道 ID 上下文绑定。
 	plaintext, err := s.protector.Open(channel.EncryptedCredential, credentialContext(channel.ID))
 	if err != nil {
 		return ResolvedChannel{}, fmt.Errorf("decrypt provider credential: %w", err)
