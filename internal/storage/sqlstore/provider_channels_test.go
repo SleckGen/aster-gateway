@@ -48,6 +48,26 @@ func TestProviderChannelPersistence(t *testing.T) {
 	}); !errors.Is(err, provider.ErrNameConflict) {
 		t.Fatalf("duplicate error = %v", err)
 	}
+	if _, err := store.CreateProviderChannel(ctx, provider.Channel{
+		ID:                  "0123456789abcdef0123456789abcdef",
+		Name:                "ÄSTER",
+		Provider:            provider.KindOpenAI,
+		BaseURL:             channel.BaseURL,
+		EncryptedCredential: "v1.unicode-first",
+		Status:              provider.StatusDisabled,
+	}); err != nil {
+		t.Fatalf("Unicode CreateProviderChannel() error = %v", err)
+	}
+	if _, err := store.CreateProviderChannel(ctx, provider.Channel{
+		ID:                  "abcdef0123456789abcdef0123456789",
+		Name:                "äster",
+		Provider:            provider.KindOpenAI,
+		BaseURL:             channel.BaseURL,
+		EncryptedCredential: "v1.unicode-second",
+		Status:              provider.StatusDisabled,
+	}); !errors.Is(err, provider.ErrNameConflict) {
+		t.Fatalf("Unicode duplicate error = %v", err)
+	}
 
 	// Act / Assert：状态和密文可以独立更新。
 	updated, err := store.UpdateProviderChannelStatus(ctx, channel.ID, provider.StatusActive)

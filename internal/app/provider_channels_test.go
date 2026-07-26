@@ -131,7 +131,9 @@ func TestProviderChannelValidationAndNotFound(t *testing.T) {
 		`{"name":"short secret","provider":"openai","base_url":"https://api.openai.com/v1","credential":"short"}`,
 	} {
 		recorder := request(fixture.handler, http.MethodPost, "/api/v1/admin/channels", body, adminToken)
-		if recorder.Code != http.StatusBadRequest || !strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) {
+		if recorder.Code != http.StatusBadRequest ||
+			recorder.Header().Get("Cache-Control") != "no-store" ||
+			!strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) {
 			t.Fatalf("invalid response = %d %s", recorder.Code, recorder.Body.String())
 		}
 	}
@@ -157,6 +159,9 @@ func TestProviderChannelValidationAndNotFound(t *testing.T) {
 	)
 	if notFound.Code != http.StatusNotFound || !strings.Contains(notFound.Body.String(), `"code":"channel_not_found"`) {
 		t.Fatalf("not found response = %d %s", notFound.Code, notFound.Body.String())
+	}
+	if notFound.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("not found Cache-Control = %q", notFound.Header().Get("Cache-Control"))
 	}
 }
 
@@ -206,6 +211,7 @@ func TestAdminDiscoversOpenAIModels(t *testing.T) {
 	// Act / Assert：禁用渠道在网络调用前返回 409。
 	disabled := request(fixture.handler, http.MethodGet, modelsPath, "", adminToken)
 	if disabled.Code != http.StatusConflict ||
+		disabled.Header().Get("Cache-Control") != "no-store" ||
 		!strings.Contains(disabled.Body.String(), `"code":"channel_disabled"`) ||
 		calls.Load() != 0 {
 		t.Fatalf("disabled response = %d %s, calls = %d", disabled.Code, disabled.Body.String(), calls.Load())
@@ -276,6 +282,7 @@ func TestOpenAIModelDiscoveryErrorIsSanitized(t *testing.T) {
 
 	// Assert：公开响应固定，日志只保留安全诊断字段。
 	if recorder.Code != http.StatusBadGateway ||
+		recorder.Header().Get("Cache-Control") != "no-store" ||
 		!strings.Contains(recorder.Body.String(), `"code":"provider_authentication_failed"`) {
 		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
 	}

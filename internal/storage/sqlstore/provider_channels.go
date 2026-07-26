@@ -28,12 +28,13 @@ func (s *Store) CreateProviderChannel(ctx context.Context, channel provider.Chan
 	// 1. 数据库只接收认证密文，不存在明文凭据参数。
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO provider_channels (
-			id, name, provider, base_url, encrypted_credential, status
+			id, name, name_key, provider, base_url, encrypted_credential, status
 		)
-		VALUES (?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?)
 	`,
 		channel.ID,
 		channel.Name,
+		provider.NameKey(channel.Name),
 		channel.Provider,
 		channel.BaseURL,
 		channel.EncryptedCredential,

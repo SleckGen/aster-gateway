@@ -8,6 +8,7 @@ import (
 	"io"
 	"net"
 	"net/http"
+	"net/url"
 	"sort"
 	"strconv"
 	"strings"
@@ -25,6 +26,9 @@ const (
 	// maxDiagnosticTokenBytes 是上游诊断标识允许的最大字节数。
 	maxDiagnosticTokenBytes = 128
 )
+
+// errResponseTooLarge 表示上游响应正文超过当前操作允许的硬上限。
+var errResponseTooLarge = errors.New("upstream response exceeds limit")
 
 // HTTPDoer 抽象发送单个 HTTP 请求所需的最小能力。
 type HTTPDoer interface {
@@ -93,7 +97,10 @@ func (c *Client) ListModels(ctx context.Context, channel provider.ResolvedChanne
 		return nil, &Error{Kind: ErrAuthentication}
 	}
 	// 2. 构造无查询参数和请求体的官方模型列表请求。
-	endpoint := strings.TrimRight(channel.Channel.BaseURL, "/") + "/models"
+	endpoint, err := modelsEndpoint(channel.Channel.BaseURL)
+	if err != nil {
+		return nil, &Error{Kind: ErrInvalidResponse}
+	}
 	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
 	if err != nil {
 		return nil, &Error{Kind: ErrInvalidResponse}
@@ -114,12 +121,12 @@ func (c *Client) ListModels(ctx context.Context, channel provider.ResolvedChanne
 
 	// 4. 非 200 响应只提取经过限制的机器可读诊断字段。
 	if response.StatusCode != http.StatusOK {
-		return nil, readUpstreamError(response)
+		return nil, readUpstreamError(ctx, response)
 	}
 	// 5. 读取带硬上限的成功响应。
 	body, err := readLimited(response.Body, maxResponseBytes)
 	if err != nil {
-		return nil, &Error{Kind: ErrInvalidResponse}
+		return nil, &Error{Kind: classifyBodyReadError(ctx, err)}
 	}
 	// 6. 解析顶层对象并拒绝尾随 JSON。
 	var envelope modelsEnvelope
@@ -153,7 +160,7 @@ func (c *Client) ListModels(ctx context.Context, channel provider.ResolvedChanne
 }
 
 // readUpstreamError 将非成功状态转换为安全上游错误。
-func readUpstreamError(response *http.Response) error {
+func readUpstreamError(ctx context.Context, response *http.Response) error {
 	// 1. 按状态码确定不依赖响应正文的稳定分类。
 	kind := ErrInvalidResponse
 	switch {
@@ -173,6 +180,10 @@ func readUpstreamError(response *http.Response) error {
 	// 3. 错误正文解析失败不改变已经确定的分类。
 	body, err := readLimited(response.Body, maxErrorResponseBytes)
 	if err != nil {
+		// 已经收到 HTTP 状态时保留状态分类，但正文读取超时仍遵守总超时契约。
+		if isTimeout(ctx, err) {
+			upstreamErr.Kind = ErrTimeout
+		}
 		return upstreamErr
 	}
 	var envelope upstreamErrorEnvelope
@@ -192,9 +203,39 @@ func readLimited(source io.Reader, limit int64) ([]byte, error) {
 		return nil, err
 	}
 	if int64(len(body)) > limit {
-		return nil, errors.New("upstream response exceeds limit")
+		return nil, errResponseTooLarge
 	}
 	return body, nil
+}
+
+// modelsEndpoint 使用 URL 结构追加模型路径，并拒绝可能改变路径语义的查询或片段。
+func modelsEndpoint(baseURL string) (string, error) {
+	// 1. 即使渠道来自内部服务，也在发送凭据前再次验证 URL 结构。
+	parsed, err := url.Parse(baseURL)
+	if err != nil ||
+		parsed.Scheme == "" ||
+		parsed.Hostname() == "" ||
+		parsed.User != nil ||
+		parsed.ForceQuery ||
+		parsed.RawQuery != "" ||
+		parsed.Fragment != "" {
+		return "", errors.New("invalid OpenAI base URL")
+	}
+	// 2. JoinPath 在路径层追加 models，避免字符串拼接把路径写入查询部分。
+	return parsed.JoinPath("models").String(), nil
+}
+
+// classifyBodyReadError 把成功响应正文读取失败转换为稳定上游错误分类。
+func classifyBodyReadError(ctx context.Context, err error) error {
+	// 响应超限属于契约错误，超时和其他传输读取错误分别归类。
+	switch {
+	case errors.Is(err, errResponseTooLarge):
+		return ErrInvalidResponse
+	case isTimeout(ctx, err):
+		return ErrTimeout
+	default:
+		return ErrUnavailable
+	}
 }
 
 // decodeSingleJSON 解码单个 JSON 值并拒绝尾随内容。

@@ -1,9 +1,16 @@
 .git
 .github
+.env
+.env.*
+!.env.example
+*.pem
+*.key
 frontend
 **/node_modules
 **/dist
 coverage
 data
 *.db
+*.db-shm
+*.db-wal
 *.log

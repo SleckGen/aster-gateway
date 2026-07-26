@@ -2,6 +2,7 @@
 package config
 
 import (
+	"bytes"
 	"encoding/base64"
 	"fmt"
 	"net"
@@ -18,6 +19,9 @@ const defaultDevelopmentJWTSecret = "aster-gateway-development-secret-change-me"
 
 // defaultDevelopmentProviderCredentialKey 是仅供非生产环境使用的固定 Base64 主密钥。
 const defaultDevelopmentProviderCredentialKey = "MDEyMzQ1Njc4OWFiY2RlZjAxMjM0NTY3ODlhYmNkZWY="
+
+// defaultDevelopmentProviderCredentialKeyPlaintext 是开发默认主密钥解码后的固定字节。
+const defaultDevelopmentProviderCredentialKeyPlaintext = "0123456789abcdef0123456789abcdef"
 
 // LookupFunc 抽象配置键查询函数，便于生产环境读取系统变量并在测试中注入数据。
 type LookupFunc func(string) (string, bool)
@@ -166,8 +170,17 @@ func Load(lookup LookupFunc) (Config, error) {
 
 	// 2. 使用集中默认值构造完整配置，显式环境变量会覆盖对应字段。
 	credentialKeyValue := rawValue("PROVIDER_CREDENTIAL_KEY", defaultDevelopmentProviderCredentialKey)
-	credentialKey, credentialKeyErr := base64.StdEncoding.DecodeString(credentialKeyValue)
-	if credentialKeyErr != nil || len(credentialKey) != 32 {
+	// credentialEncoding 拒绝非零填充位，重新编码比较同时拒绝会被解码器忽略的换行。
+	credentialEncoding := base64.StdEncoding.Strict()
+	credentialKey, credentialKeyErr := credentialEncoding.DecodeString(credentialKeyValue)
+	// usesDefaultCredentialKey 比较真实密钥字节，防止等价编码绕过生产默认值检查。
+	usesDefaultCredentialKey := bytes.Equal(
+		credentialKey,
+		[]byte(defaultDevelopmentProviderCredentialKeyPlaintext),
+	)
+	if credentialKeyErr != nil ||
+		len(credentialKey) != 32 ||
+		credentialEncoding.EncodeToString(credentialKey) != credentialKeyValue {
 		issues = append(issues, "PROVIDER_CREDENTIAL_KEY must be standard Base64 encoding of exactly 32 bytes")
 		credentialKey = nil
 	}
@@ -216,7 +229,14 @@ func Load(lookup LookupFunc) (Config, error) {
 	if !oneOf(cfg.App.Env, "development", "test", "production") {
 		issues = append(issues, "APP_ENV must be one of development, test, production")
 	}
-	if _, _, err := net.SplitHostPort(cfg.HTTP.Addr); err != nil {
+	// portText 接收 SplitHostPort 返回的端口文本，监听端口只允许十进制有效范围。
+	_, portText, addressErr := net.SplitHostPort(cfg.HTTP.Addr)
+	portNumber, portErr := strconv.Atoi(portText)
+	if addressErr != nil ||
+		portErr != nil ||
+		portText == "" ||
+		portNumber < 1 ||
+		portNumber > 65535 {
 		issues = append(issues, "HTTP_ADDR must be a valid host:port")
 	}
 	// 4. 校验日志级别、数据库驱动和连接池边界。
@@ -248,7 +268,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	if cfg.App.Env == "production" && cfg.Auth.JWTSecret == defaultDevelopmentJWTSecret {
 		issues = append(issues, "AUTH_JWT_SECRET must be explicitly configured for production")
 	}
-	if cfg.App.Env == "production" && credentialKeyValue == defaultDevelopmentProviderCredentialKey {
+	if cfg.App.Env == "production" && usesDefaultCredentialKey {
 		issues = append(issues, "PROVIDER_CREDENTIAL_KEY must be explicitly configured for production")
 	}
 	if cfg.Auth.BcryptCost < 10 || cfg.Auth.BcryptCost > 14 {

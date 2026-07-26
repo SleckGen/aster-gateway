@@ -53,6 +53,18 @@ func TestAPITokenRepositoryLifecycle(t *testing.T) {
 	if err != nil || loaded.LastUsedAt == nil || !loaded.LastUsedAt.Equal(usedAt) {
 		t.Fatalf("APITokenByID() = %+v, %v", loaded, err)
 	}
+	// Act：先写入较新时间，再模拟较早开始但较晚完成的请求写入旧时间。
+	latestUsedAt := usedAt.Add(2 * time.Hour)
+	if err := store.MarkAPITokenUsed(ctx, created.ID, latestUsedAt); err != nil {
+		t.Fatalf("newer MarkAPITokenUsed() error = %v", err)
+	}
+	if err := store.MarkAPITokenUsed(ctx, created.ID, usedAt); err != nil {
+		t.Fatalf("stale MarkAPITokenUsed() error = %v", err)
+	}
+	loaded, err = store.APITokenByID(ctx, created.ID)
+	if err != nil || loaded.LastUsedAt == nil || !loaded.LastUsedAt.Equal(latestUsedAt) {
+		t.Fatalf("monotonic APITokenByID() = %+v, %v", loaded, err)
+	}
 
 	// Assert：列表筛选返回预期集合。
 	tokens, err := store.ListAPITokens(ctx, user.ID)
@@ -64,7 +76,7 @@ func TestAPITokenRepositoryLifecycle(t *testing.T) {
 	}
 
 	// Act / Assert：撤销幂等并保留首次撤销时间。
-	revokedAt := usedAt.Add(time.Hour)
+	revokedAt := latestUsedAt.Add(time.Hour)
 	if err := store.RevokeAPIToken(ctx, created.ID, revokedAt); err != nil {
 		t.Fatalf("RevokeAPIToken() error = %v", err)
 	}

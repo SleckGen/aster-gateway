@@ -84,6 +84,22 @@ go run ./cmd/server
 
 管理员创建成功后，应从长期运行环境中移除引导密码。
 
+## 容器运行
+
+镜像以非 root 用户运行，并把 `/data` 作为默认 SQLite 数据目录。生产使用时应挂载持久化卷，并显式注入生产密钥：
+
+```bash
+docker build -t aster-gateway .
+docker run --rm -p 8080:8080 \
+  -v aster-gateway-data:/data \
+  -e APP_ENV=production \
+  -e AUTH_JWT_SECRET="<at-least-32-random-bytes>" \
+  -e PROVIDER_CREDENTIAL_KEY="<base64-encoded-32-random-bytes>" \
+  aster-gateway
+```
+
+容器内默认数据库地址为 `file:/data/aster-gateway.db`；宿主机直接运行时仍使用配置表中的开发默认值。
+
 ## 管理端接口
 
 | 方法 | 路径 | 权限 | 作用 |
@@ -124,6 +140,7 @@ npm run dev
 ```bash
 go test ./...
 go vet ./...
+go build ./...
 cd frontend
 npm run typecheck
 npm run build

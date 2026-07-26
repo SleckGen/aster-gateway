@@ -92,6 +92,8 @@ func (e *ValidationError) Error() string {
 type Store interface {
 	// CreateUser 保存新用户并返回数据库生成的时间字段。
 	CreateUser(context.Context, User) (User, error)
+	// CreateBootstrapAdmin 仅在用户表为空时原子创建首位管理员。
+	CreateBootstrapAdmin(context.Context, User) (User, bool, error)
 	// UserByEmail 根据规范化邮箱查询用户。
 	UserByEmail(context.Context, string) (User, error)
 	// UserByID 根据稳定用户 ID 查询用户。

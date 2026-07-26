@@ -89,10 +89,35 @@ func TestLoadRequiresProductionJWTSecret(t *testing.T) {
 	}
 }
 
+// TestLoadRejectsEquivalentProductionCredentialKey 验证默认主密钥不能通过等价 Base64 文本绕过生产检查。
+func TestLoadRejectsEquivalentProductionCredentialKey(t *testing.T) {
+	// Arrange：在公开开发默认编码中插入会被普通 Base64 解码器忽略的换行。
+	equivalentDefault := defaultDevelopmentProviderCredentialKey[:20] + "\n" + defaultDevelopmentProviderCredentialKey[20:]
+	// Act：提供合法 JWT 密钥，隔离验证上游凭据主密钥错误。
+	_, err := Load(func(key string) (string, bool) {
+		switch key {
+		case "APP_ENV":
+			return "production", true
+		case "AUTH_JWT_SECRET":
+			return "production-secret-with-at-least-32-bytes", true
+		case "PROVIDER_CREDENTIAL_KEY":
+			return equivalentDefault, true
+		default:
+			return "", false
+		}
+	})
+	// Assert：非规范文本和解码后默认值都必须阻止生产启动。
+	if err == nil ||
+		!strings.Contains(err.Error(), "standard Base64") ||
+		!strings.Contains(err.Error(), "explicitly configured for production") {
+		t.Fatalf("Load() error = %v, want canonical and production key errors", err)
+	}
+}
+
 // TestLoadRejectsInvalidProviderCredentialKey 验证凭据主密钥必须是 32 字节标准 Base64。
 func TestLoadRejectsInvalidProviderCredentialKey(t *testing.T) {
-	// Arrange：准备非法编码和错误长度两种主密钥。
-	for _, value := range []string{"not-base64", "c2hvcnQ="} {
+	// Arrange：准备非法编码、错误长度和非零填充位三种主密钥。
+	for _, value := range []string{"not-base64", "c2hvcnQ=", defaultDevelopmentProviderCredentialKey[:42] + "Z="} {
 		// Act：加载包含错误主密钥的配置。
 		_, err := Load(func(key string) (string, bool) {
 			if key == "PROVIDER_CREDENTIAL_KEY" {
@@ -103,6 +128,24 @@ func TestLoadRejectsInvalidProviderCredentialKey(t *testing.T) {
 		// Assert：错误只说明配置约束。
 		if err == nil || !strings.Contains(err.Error(), "PROVIDER_CREDENTIAL_KEY") {
 			t.Fatalf("Load() error = %v", err)
+		}
+	}
+}
+
+// TestLoadRejectsInvalidHTTPPort 验证监听端口必须为 1 到 65535 的十进制整数。
+func TestLoadRejectsInvalidHTTPPort(t *testing.T) {
+	// Arrange：列出结构可解析但无法作为服务监听端口的边界值。
+	for _, value := range []string{"127.0.0.1:0", "127.0.0.1:70000", "127.0.0.1:http"} {
+		// Act：加载单一地址覆盖值。
+		_, err := Load(func(key string) (string, bool) {
+			if key == "HTTP_ADDR" {
+				return value, true
+			}
+			return "", false
+		})
+		// Assert：错误必须在服务创建前定位到 HTTP_ADDR。
+		if err == nil || !strings.Contains(err.Error(), "HTTP_ADDR") {
+			t.Fatalf("Load(%q) error = %v", value, err)
 		}
 	}
 }
@@ -196,5 +239,3 @@ func TestLoadAggregatesValidationErrors(t *testing.T) {
 		}
 	}
 }
-
-// Assert：逐组检查关键默认值。

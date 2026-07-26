@@ -2,8 +2,14 @@ package sqlstore
 
 import (
 	"context"
+	"database/sql"
 	"fmt"
+
+	"aster-gateway/internal/provider"
 )
+
+// migrationApply 定义需要使用 Go 逻辑完成的数据迁移步骤。
+type migrationApply func(context.Context, *sql.Tx) error
 
 // migration 描述一个按版本顺序执行的数据库结构变更。
 type migration struct {
@@ -13,6 +19,8 @@ type migration struct {
 	name string
 	// query 是在迁移事务中执行的 SQL。
 	query string
+	// apply 在迁移需要数据规范化时替代单一 SQL 文本执行。
+	apply migrationApply
 }
 
 // migrations 按版本升序列出应用当前全部结构迁移。
@@ -70,6 +78,11 @@ var migrations = []migration{
 			updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 		)`,
 	},
+	{
+		version: 5,
+		name:    "add_provider_channel_name_key",
+		apply:   migrateProviderChannelNameKey,
+	},
 }
 
 // createMigrationsTable 创建用于记录已应用版本的元数据表。
@@ -78,6 +91,78 @@ const createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (
 	name TEXT NOT NULL,
 	applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
 )`
+
+// migrateProviderChannelNameKey 用 Go Unicode 折叠键重建渠道表并保持迁移原子性。
+func migrateProviderChannelNameKey(ctx context.Context, tx *sql.Tx) error {
+	// 1. 新表使用 name_key 唯一约束替代 SQLite 仅支持 ASCII 的 NOCASE。
+	if _, err := tx.ExecContext(ctx, `CREATE TABLE provider_channels_v5 (
+		id TEXT PRIMARY KEY,
+		name TEXT NOT NULL,
+		name_key TEXT NOT NULL UNIQUE,
+		provider TEXT NOT NULL,
+		base_url TEXT NOT NULL,
+		encrypted_credential TEXT NOT NULL,
+		status TEXT NOT NULL CHECK (status IN ('active', 'disabled')),
+		created_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP,
+		updated_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`); err != nil {
+		return fmt.Errorf("create provider channel name-key table: %w", err)
+	}
+
+	// 2. 先把旧数据完整读入内存，避免在活动结果集上同时重建同一数据库结构。
+	rows, err := tx.QueryContext(ctx, "SELECT "+providerChannelColumns+" FROM provider_channels ORDER BY id")
+	if err != nil {
+		return fmt.Errorf("read provider channels for name-key migration: %w", err)
+	}
+	// channels 保存等待写入新表的旧渠道实体，凭据始终保持密文形态。
+	channels := make([]provider.Channel, 0)
+	for rows.Next() {
+		channel, err := scanProviderChannel(rows)
+		if err != nil {
+			_ = rows.Close()
+			return fmt.Errorf("scan provider channel for name-key migration: %w", err)
+		}
+		channels = append(channels, channel)
+	}
+	if err := rows.Close(); err != nil {
+		return fmt.Errorf("close provider channel migration rows: %w", err)
+	}
+	if err := rows.Err(); err != nil {
+		return fmt.Errorf("iterate provider channel migration rows: %w", err)
+	}
+
+	// 3. 使用与新建渠道完全相同的 Unicode 折叠算法回填唯一键。
+	for _, channel := range channels {
+		if _, err := tx.ExecContext(ctx, `
+			INSERT INTO provider_channels_v5 (
+				id, name, name_key, provider, base_url, encrypted_credential,
+				status, created_at, updated_at
+			)
+			VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
+		`,
+			channel.ID,
+			channel.Name,
+			provider.NameKey(channel.Name),
+			channel.Provider,
+			channel.BaseURL,
+			channel.EncryptedCredential,
+			channel.Status,
+			channel.CreatedAt,
+			channel.UpdatedAt,
+		); err != nil {
+			return fmt.Errorf("backfill provider channel name key: %w", err)
+		}
+	}
+
+	// 4. 只有全部旧数据通过唯一约束后才替换正式表。
+	if _, err := tx.ExecContext(ctx, "DROP TABLE provider_channels"); err != nil {
+		return fmt.Errorf("drop legacy provider channel table: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, "ALTER TABLE provider_channels_v5 RENAME TO provider_channels"); err != nil {
+		return fmt.Errorf("activate provider channel name-key table: %w", err)
+	}
+	return nil
+}
 
 // Migrate 在单个事务中按版本顺序应用尚未执行的数据库迁移。
 func (s *Store) Migrate(ctx context.Context) error {
@@ -120,8 +205,15 @@ func (s *Store) Migrate(ctx context.Context) error {
 		if applied[item.version] {
 			continue
 		}
-		if _, err := tx.ExecContext(ctx, item.query); err != nil {
-			return fmt.Errorf("apply migration %d (%s): %w", item.version, item.name, err)
+		// migrationErr 保存 SQL 迁移或 Go 数据迁移的统一结果。
+		var migrationErr error
+		if item.apply != nil {
+			migrationErr = item.apply(ctx, tx)
+		} else {
+			_, migrationErr = tx.ExecContext(ctx, item.query)
+		}
+		if migrationErr != nil {
+			return fmt.Errorf("apply migration %d (%s): %w", item.version, item.name, migrationErr)
 		}
 		if _, err := tx.ExecContext(ctx,
 			"INSERT INTO schema_migrations(version, name) VALUES (?, ?)",

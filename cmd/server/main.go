@@ -10,6 +10,7 @@ import (
 	"os"
 	"os/signal"
 	"syscall"
+	"time"
 
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/app"
@@ -168,15 +169,32 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("shutdown requested")
 	}
 
-	// 12. 在独立超时上下文中停止接受新请求并等待活跃请求完成。
-	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
-	defer cancel()
-	if err := server.Shutdown(shutdownCtx); err != nil {
-		return fmt.Errorf("shutdown HTTP server: %w", err)
-	}
-	// 13. 回收监听协程，并忽略正常的 ServerClosed 结果。
-	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
-		return fmt.Errorf("serve HTTP during shutdown: %w", err)
+	// 12. 优先优雅关闭；超时后强制断开连接并等待监听协程退出。
+	if err := shutdownHTTPServer(server, serveErr, cfg.HTTP.ShutdownTimeout); err != nil {
+		return err
 	}
 	return nil
+}
+
+// shutdownHTTPServer 在给定时限内优雅停止 HTTP 服务，超时后强制关闭并回收监听协程。
+func shutdownHTTPServer(server *http.Server, serveErr <-chan error, timeout time.Duration) error {
+	// 1. 停止接受新连接，并在独立超时上下文中等待活跃请求完成。
+	shutdownCtx, cancel := context.WithTimeout(context.Background(), timeout)
+	defer cancel()
+	shutdownErr := server.Shutdown(shutdownCtx)
+
+	// 2. 优雅关闭超时时强制断开仍然活跃的连接，避免数据库先于 HTTP 停止。
+	var result error
+	if shutdownErr != nil {
+		result = fmt.Errorf("shutdown HTTP server: %w", shutdownErr)
+		if closeErr := server.Close(); closeErr != nil {
+			result = errors.Join(result, fmt.Errorf("force close HTTP server: %w", closeErr))
+		}
+	}
+
+	// 3. 无论关闭路径是否成功，都等待监听协程返回后再允许上层释放数据库。
+	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
+		result = errors.Join(result, fmt.Errorf("serve HTTP during shutdown: %w", err))
+	}
+	return result
 }

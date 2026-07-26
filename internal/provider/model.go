@@ -4,7 +4,9 @@ package provider
 import (
 	"context"
 	"errors"
+	"strings"
 	"time"
+	"unicode"
 )
 
 // Kind 标识渠道使用的上游服务商协议。
@@ -125,4 +127,23 @@ type Store interface {
 	UpdateProviderChannelStatus(context.Context, string, Status) (Channel, error)
 	// UpdateProviderChannelCredential 原子替换渠道认证密文。
 	UpdateProviderChannelCredential(context.Context, string, string) error
+}
+
+// NameKey 把渠道名称转换为稳定的 Unicode 简单大小写折叠键。
+func NameKey(value string) string {
+	// 1. 预分配原字符串字节容量，常见 ASCII 名称无需再次扩容。
+	var builder strings.Builder
+	builder.Grow(len(value))
+	for _, character := range value {
+		// 2. 在当前字符的 SimpleFold 等价环中选择最小码点作为规范代表。
+		canonical := character
+		for folded := unicode.SimpleFold(character); folded != character; folded = unicode.SimpleFold(folded) {
+			if folded < canonical {
+				canonical = folded
+			}
+		}
+		builder.WriteRune(canonical)
+	}
+	// 3. 同一简单大小写折叠集合中的名称会得到完全相同的持久化键。
+	return builder.String()
 }

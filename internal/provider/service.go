@@ -159,8 +159,9 @@ func normalizeChannel(input CreateInput) (string, Kind, string, Status, error) {
 	parsed, err := url.Parse(strings.TrimSpace(input.BaseURL))
 	if err != nil ||
 		parsed.Scheme != "https" ||
-		parsed.Host == "" ||
+		parsed.Hostname() == "" ||
 		parsed.User != nil ||
+		parsed.ForceQuery ||
 		parsed.RawQuery != "" ||
 		parsed.Fragment != "" {
 		return "", "", "", "", &ValidationError{Message: "base_url must be an HTTPS URL without credentials, query, or fragment"}

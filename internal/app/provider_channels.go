@@ -78,6 +78,8 @@ func registerProviderChannelRoutes(
 				httpx.WriteJSON(w, http.StatusOK, providerChannelsResponse{Data: channels})
 			}))(w, r)
 		case http.MethodPost:
+			// 创建请求包含上游凭据，认证失败和校验失败响应同样禁止缓存。
+			w.Header().Set("Cache-Control", "no-store")
 			authenticate(logger, identityService, requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
 				if channelService == nil {
 					httpx.WriteError(w, errors.New("provider channel service is unavailable"))
@@ -111,7 +113,7 @@ func registerProviderChannelRoutes(
 	})
 
 	// 2. 成员路由解析固定 ID 和操作后缀。
-	mux.HandleFunc("/api/v1/admin/channels/", authenticate(logger, identityService,
+	memberHandler := authenticate(logger, identityService,
 		requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
 			if channelService == nil {
 				httpx.WriteError(w, errors.New("provider channel service is unavailable"))
@@ -193,7 +195,12 @@ func registerProviderChannelRoutes(
 			}
 			httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
 		}),
-	))
+	)
+	mux.HandleFunc("/api/v1/admin/channels/", func(w http.ResponseWriter, r *http.Request) {
+		// 成员操作可能读取账户模型或轮换凭据，所有成功和错误响应统一禁止缓存。
+		w.Header().Set("Cache-Control", "no-store")
+		memberHandler(w, r)
+	})
 }
 
 // writeProviderChannelError 把渠道领域错误映射为稳定管理 API 契约。

@@ -33,6 +33,33 @@ func (s *Store) CreateUser(ctx context.Context, user identity.User) (identity.Us
 	return s.UserByID(ctx, user.ID)
 }
 
+// CreateBootstrapAdmin 仅在用户表为空时通过单条条件插入原子创建首位管理员。
+func (s *Store) CreateBootstrapAdmin(ctx context.Context, user identity.User) (identity.User, bool, error) {
+	// 1. 在同一条 INSERT 中判断空表并写入，避免多个进程先后 Count 产生竞态。
+	result, err := s.db.ExecContext(ctx, `
+		INSERT INTO users (id, email, password_hash, role, status)
+		SELECT ?, ?, ?, ?, ?
+		WHERE NOT EXISTS (SELECT 1 FROM users)
+	`, user.ID, user.Email, user.PasswordHash, user.Role, user.Status)
+	if err != nil {
+		return identity.User{}, false, fmt.Errorf("insert bootstrap administrator: %w", err)
+	}
+	// 2. 未插入表示其他启动实例或既有数据已经占据首位用户。
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return identity.User{}, false, fmt.Errorf("read bootstrap administrator count: %w", err)
+	}
+	if affected == 0 {
+		return identity.User{}, false, nil
+	}
+	// 3. 只有本次实际插入时才读取数据库生成的时间字段。
+	created, err := s.UserByID(ctx, user.ID)
+	if err != nil {
+		return identity.User{}, false, err
+	}
+	return created, true, nil
+}
+
 // UserByEmail 根据大小写不敏感的规范化邮箱查询用户。
 func (s *Store) UserByEmail(ctx context.Context, email string) (identity.User, error) {
 	// 列字段顺序由 userColumns 与 scanUser 共同约束。

@@ -12,6 +12,8 @@ type Service struct {
 	store Store
 	// passwords 提供 bcrypt 哈希和比较能力。
 	passwords *Passwords
+	// comparePassword 执行 bcrypt 比较，并允许测试确认所有账户状态都经过相同验证步骤。
+	comparePassword func(string, string) error
 	// tokens 提供后台 JWT 签发和验证能力。
 	tokens *Tokens
 }
@@ -32,11 +34,31 @@ func NewService(store Store, passwords *Passwords, tokens *Tokens) (*Service, er
 	if store == nil || passwords == nil || tokens == nil {
 		return nil, errors.New("identity dependencies must not be nil")
 	}
-	return &Service{store: store, passwords: passwords, tokens: tokens}, nil
+	return &Service{
+		store:           store,
+		passwords:       passwords,
+		comparePassword: passwords.Compare,
+		tokens:          tokens,
+	}, nil
 }
 
 // CreateUser 校验输入、哈希密码并保存一个启用状态的新用户。
 func (s *Service) CreateUser(ctx context.Context, email, password string, role Role) (User, error) {
+	// 1. 构建已经完成全部领域校验的用户实体。
+	user, err := s.newUser(email, password, role)
+	if err != nil {
+		return User{}, err
+	}
+	// 2. 保存用户，并保留可识别的错误链。
+	created, err := s.store.CreateUser(ctx, user)
+	if err != nil {
+		return User{}, fmt.Errorf("create user: %w", err)
+	}
+	return created, nil
+}
+
+// newUser 规范化身份输入、哈希密码并构建启用状态的新用户实体。
+func (s *Service) newUser(email, password string, role Role) (User, error) {
 	// 1. 规范化邮箱并校验角色。
 	normalizedEmail, err := NormalizeEmail(email)
 	if err != nil {
@@ -55,18 +77,14 @@ func (s *Service) CreateUser(ctx context.Context, email, password string, role R
 	if err != nil {
 		return User{}, err
 	}
-	// 4. 保存启用状态的用户，并保留可识别的错误链。
-	user, err := s.store.CreateUser(ctx, User{
+	// 4. 返回只包含 bcrypt 摘要、不包含明文密码的待持久化实体。
+	return User{
 		ID:           id,
 		Email:        normalizedEmail,
 		PasswordHash: passwordHash,
 		Role:         role,
 		Status:       StatusActive,
-	})
-	if err != nil {
-		return User{}, fmt.Errorf("create user: %w", err)
-	}
-	return user, nil
+	}, nil
 }
 
 // Login 使用统一失败语义验证邮箱、密码和用户状态，并签发后台 JWT。
@@ -85,8 +103,9 @@ func (s *Service) Login(ctx context.Context, email, password string) (LoginResul
 		}
 		return LoginResult{}, fmt.Errorf("find login user: %w", err)
 	}
-	// 3. 禁用用户和密码错误返回完全相同的领域错误。
-	if user.Status != StatusActive || s.passwords.Compare(user.PasswordHash, password) != nil {
+	// 3. 无论账户是否禁用都执行 bcrypt，避免账户状态形成计时侧信道。
+	passwordErr := s.comparePassword(user.PasswordHash, password)
+	if passwordErr != nil || user.Status != StatusActive {
 		return LoginResult{}, ErrInvalidCredentials
 	}
 	// 4. 仅为验证成功的启用用户签发访问令牌。
@@ -153,15 +172,16 @@ func (s *Service) BootstrapAdmin(ctx context.Context, email, password string) (U
 	if count > 0 {
 		return User{}, false, nil
 	}
-	// 2. 使用普通用户创建路径生成管理员，确保复用全部安全校验。
-	user, err := s.CreateUser(ctx, email, password, RoleAdmin)
+	// 2. 构建管理员实体，复用普通用户的邮箱、密码和随机 ID 规则。
+	user, err := s.newUser(email, password, RoleAdmin)
 	if err != nil {
-		if errors.Is(err, ErrEmailConflict) {
-			// 并发启动时另一实例可能已经完成创建，此时视为幂等成功。
-			return User{}, false, nil
-		}
 		return User{}, false, err
 	}
-	// 3. created=true 仅用于调用方记录一次无敏感信息的启动日志。
-	return user, true, nil
+	// 3. 最终写入必须在单条 SQL 中再次确认用户表为空，关闭并发启动窗口。
+	createdUser, created, err := s.store.CreateBootstrapAdmin(ctx, user)
+	if err != nil {
+		return User{}, false, fmt.Errorf("create bootstrap administrator: %w", err)
+	}
+	// 4. created=true 仅用于调用方记录一次无敏感信息的启动日志。
+	return createdUser, created, nil
 }

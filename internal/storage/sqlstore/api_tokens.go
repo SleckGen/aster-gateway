@@ -138,10 +138,13 @@ func (s *Store) RevokeAPIToken(ctx context.Context, id string, revokedAt time.Ti
 
 // MarkAPITokenUsed 记录最近使用时间，并再次确认令牌及用户仍然启用。
 func (s *Store) MarkAPITokenUsed(ctx context.Context, id string, usedAt time.Time) error {
-	// 1. 单条更新语句关闭查询后并发撤销或用户禁用的窗口。
+	// 1. 单条更新语句关闭查询后并发撤销或用户禁用的窗口，并保证使用时间单调前进。
 	result, err := s.db.ExecContext(ctx, `
 		UPDATE api_tokens
-		SET last_used_at = ?
+		SET last_used_at = CASE
+			WHEN last_used_at IS NULL OR last_used_at < ? THEN ?
+			ELSE last_used_at
+		END
 		WHERE id = ?
 			AND status = ?
 			AND EXISTS (
@@ -150,7 +153,7 @@ func (s *Store) MarkAPITokenUsed(ctx context.Context, id string, usedAt time.Tim
 				WHERE users.id = api_tokens.user_id
 					AND users.status = ?
 			)
-	`, usedAt, id, apitoken.StatusActive, identity.StatusActive)
+	`, usedAt, usedAt, id, apitoken.StatusActive, identity.StatusActive)
 	if err != nil {
 		return fmt.Errorf("update API token usage: %w", err)
 	}

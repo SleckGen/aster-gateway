@@ -1,12 +1,15 @@
-.PHONY: check test vet fmt frontend-install frontend-typecheck frontend-build run
+.PHONY: check test vet build fmt frontend-install frontend-typecheck frontend-build run
 
-check: test vet frontend-typecheck frontend-build
+check: test vet build frontend-typecheck frontend-build
 
 test:
 	go test ./...
 
 vet:
 	go vet ./...
+
+build:
+	go build ./...
 
 fmt:
 	gofmt -w ./cmd ./internal

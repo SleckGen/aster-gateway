@@ -13,6 +13,30 @@ import (
 	"aster-gateway/internal/provider"
 )
 
+// doerFunc 允许测试以内联函数构造最小 HTTPDoer。
+type doerFunc func(*http.Request) (*http.Response, error)
+
+// Do 调用测试注入的请求函数。
+func (f doerFunc) Do(request *http.Request) (*http.Response, error) {
+	// 直接转发参数，便于测试观察是否发生网络发送。
+	return f(request)
+}
+
+// failingReadCloser 模拟收到响应头后正文连接读取失败。
+type failingReadCloser struct{}
+
+// Read 始终返回传输读取错误。
+func (failingReadCloser) Read([]byte) (int, error) {
+	// 固定错误用于验证分类，不包含 URL 或凭据。
+	return 0, errors.New("test response body read failed")
+}
+
+// Close 模拟成功关闭响应正文。
+func (failingReadCloser) Close() error {
+	// 测试读取器没有需要释放的资源。
+	return nil
+}
+
 // TestListModelsSendsOfficialRequestAndNormalizesResponse 验证官方请求契约和模型规范化。
 func TestListModelsSendsOfficialRequestAndNormalizesResponse(t *testing.T) {
 	// Arrange：启动只接受正确方法、路径和请求头的模拟上游。
@@ -176,6 +200,88 @@ func TestListModelsClassifiesTimeout(t *testing.T) {
 	_, err = client.ListModels(context.Background(), resolvedChannel(server.URL, "test-openai-api-key"))
 	if !errors.Is(err, ErrTimeout) || strings.Contains(err.Error(), server.URL) {
 		t.Fatalf("ListModels() error = %v", err)
+	}
+}
+
+// TestListModelsClassifiesResponseBodyTimeout 验证收到成功响应头后的正文超时映射。
+func TestListModelsClassifiesResponseBodyTimeout(t *testing.T) {
+	// Arrange：立即提交 200 响应头，随后让正文读取超过客户端总时限。
+	server := httptest.NewServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.WriteHeader(http.StatusOK)
+		if flusher, ok := w.(http.Flusher); ok {
+			flusher.Flush()
+		}
+		time.Sleep(100 * time.Millisecond)
+		_, _ = w.Write([]byte(`{"object":"list","data":[]}`))
+	}))
+	t.Cleanup(server.Close)
+	client, err := NewClient(NewHTTPClient(10*time.Millisecond), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+
+	// Act：在响应正文尚未完成时触发客户端总超时。
+	_, err = client.ListModels(context.Background(), resolvedChannel(server.URL, "test-openai-api-key"))
+
+	// Assert：正文阶段超时仍映射为稳定超时分类。
+	if !errors.Is(err, ErrTimeout) {
+		t.Fatalf("ListModels() error = %v, want %v", err, ErrTimeout)
+	}
+}
+
+// TestListModelsClassifiesResponseBodyReadFailure 验证正文连接失败映射为上游不可用。
+func TestListModelsClassifiesResponseBodyReadFailure(t *testing.T) {
+	// Arrange：注入已经收到 200 状态但正文读取失败的执行器。
+	client, err := NewClient(doerFunc(func(*http.Request) (*http.Response, error) {
+		return &http.Response{
+			StatusCode: http.StatusOK,
+			Header:     make(http.Header),
+			Body:       failingReadCloser{},
+		}, nil
+	}), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+
+	// Act：读取模拟上游正文。
+	_, err = client.ListModels(
+		context.Background(),
+		resolvedChannel("https://api.openai.example/v1", "test-openai-api-key"),
+	)
+
+	// Assert：传输读取错误不能伪装成 JSON 契约错误。
+	if !errors.Is(err, ErrUnavailable) {
+		t.Fatalf("ListModels() error = %v, want %v", err, ErrUnavailable)
+	}
+}
+
+// TestListModelsRejectsUnsafeBaseURLBeforeSending 验证适配器的发送前 URL 防御边界。
+func TestListModelsRejectsUnsafeBaseURLBeforeSending(t *testing.T) {
+	// Arrange：任何请求发送都立即使测试失败。
+	var calls atomic.Int32
+	client, err := NewClient(doerFunc(func(*http.Request) (*http.Response, error) {
+		calls.Add(1)
+		return nil, errors.New("unexpected request")
+	}), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("NewClient() error = %v", err)
+	}
+
+	// Act / Assert：空查询标记和空主机名在设置 Authorization 前被拒绝。
+	for _, baseURL := range []string{
+		"https://api.openai.com/v1?",
+		"https://:443/v1",
+	} {
+		_, err := client.ListModels(
+			context.Background(),
+			resolvedChannel(baseURL, "test-openai-api-key"),
+		)
+		if !errors.Is(err, ErrInvalidResponse) {
+			t.Fatalf("ListModels(%q) error = %v, want %v", baseURL, err, ErrInvalidResponse)
+		}
+	}
+	if calls.Load() != 0 {
+		t.Fatalf("unsafe base URL sent %d requests", calls.Load())
 	}
 }
 

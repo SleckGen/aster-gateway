@@ -4,6 +4,7 @@ import (
 	"context"
 	"errors"
 	"fmt"
+	"sync"
 	"testing"
 
 	"aster-gateway/internal/identity"
@@ -98,6 +99,75 @@ func TestUserRepositoryReturnsNotFound(t *testing.T) {
 	}
 	if _, err := store.UpdateUserStatus(ctx, "missing", identity.StatusDisabled); !errors.Is(err, identity.ErrUserNotFound) {
 		t.Fatalf("UpdateUserStatus() error = %v", err)
+	}
+}
+
+// TestCreateBootstrapAdminIsAtomic 验证并发引导只能插入一个首位管理员。
+func TestCreateBootstrapAdminIsAtomic(t *testing.T) {
+	// Arrange：创建空数据库和两个使用不同邮箱的管理员候选。
+	ctx := context.Background()
+	store := openMigratedStore(t)
+	candidates := []identity.User{
+		{
+			ID:           "bootstrap-admin-1",
+			Email:        "first-admin@example.com",
+			PasswordHash: "$hash-1",
+			Role:         identity.RoleAdmin,
+			Status:       identity.StatusActive,
+		},
+		{
+			ID:           "bootstrap-admin-2",
+			Email:        "second-admin@example.com",
+			PasswordHash: "$hash-2",
+			Role:         identity.RoleAdmin,
+			Status:       identity.StatusActive,
+		},
+	}
+	// result 保存每个并发创建调用的插入状态和错误。
+	type result struct {
+		// created 表示本次调用是否实际插入用户。
+		created bool
+		// err 保存仓储调用错误。
+		err error
+	}
+	results := make(chan result, len(candidates))
+	start := make(chan struct{})
+	var workers sync.WaitGroup
+
+	// Act：让两个候选同时尝试占据首位管理员。
+	for _, candidate := range candidates {
+		candidate := candidate
+		workers.Add(1)
+		go func() {
+			defer workers.Done()
+			<-start
+			_, created, err := store.CreateBootstrapAdmin(ctx, candidate)
+			results <- result{created: created, err: err}
+		}()
+	}
+	close(start)
+	workers.Wait()
+	close(results)
+
+	// Assert：所有调用正常结束，并且只有一个调用实际创建。
+	createdCount := 0
+	for result := range results {
+		if result.err != nil {
+			t.Fatalf("CreateBootstrapAdmin() error = %v", result.err)
+		}
+		if result.created {
+			createdCount++
+		}
+	}
+	if createdCount != 1 {
+		t.Fatalf("created administrators = %d, want 1", createdCount)
+	}
+	count, err := store.CountUsers(ctx)
+	if err != nil {
+		t.Fatalf("CountUsers() error = %v", err)
+	}
+	if count != 1 {
+		t.Fatalf("stored users = %d, want 1", count)
 	}
 }
 
