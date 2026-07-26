@@ -36,6 +36,8 @@ type Config struct {
 	Auth Auth
 	// Security 保存上游凭据加密等安全配置。
 	Security Security
+	// Upstream 保存模型服务商 HTTP 调用配置。
+	Upstream Upstream
 }
 
 // App 描述应用名称、版本和环境。
@@ -102,6 +104,12 @@ type Auth struct {
 type Security struct {
 	// ProviderCredentialKey 是解码后的 32 字节 AES-256-GCM 主密钥。
 	ProviderCredentialKey []byte
+}
+
+// Upstream 描述模型服务商 HTTP 请求边界。
+type Upstream struct {
+	// RequestTimeout 是单次上游 HTTP 请求的总时限。
+	RequestTimeout time.Duration
 }
 
 // FromEnv 从当前进程环境变量加载并校验配置。
@@ -193,6 +201,9 @@ func Load(lookup LookupFunc) (Config, error) {
 			BootstrapAdminPassword: rawValue("AUTH_BOOTSTRAP_ADMIN_PASSWORD", ""),
 		},
 		Security: Security{ProviderCredentialKey: credentialKey},
+		Upstream: Upstream{
+			RequestTimeout: durationValue("PROVIDER_REQUEST_TIMEOUT", 15*time.Second),
+		},
 	}
 
 	// 3. 校验应用身份和运行环境枚举。
@@ -223,6 +234,9 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	if cfg.Database.MaxIdleConns < 0 || cfg.Database.MaxIdleConns > cfg.Database.MaxOpenConns {
 		issues = append(issues, "DATABASE_MAX_IDLE_CONNS must be between zero and DATABASE_MAX_OPEN_CONNS")
+	}
+	if cfg.Upstream.RequestTimeout < time.Second || cfg.Upstream.RequestTimeout > 2*time.Minute {
+		issues = append(issues, "PROVIDER_REQUEST_TIMEOUT must be between 1s and 2m")
 	}
 	// 5. 校验认证密钥、令牌有效期和密码哈希强度。
 	if cfg.Auth.Issuer == "" {

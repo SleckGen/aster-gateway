@@ -17,6 +17,7 @@ import (
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/provider"
 	"aster-gateway/internal/storage/sqlstore"
+	openaiupstream "aster-gateway/internal/upstream/openai"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -40,6 +41,20 @@ type authFixture struct {
 
 // newAuthFixture 创建内存 SQLite、真实领域服务和完整 HTTP Handler。
 func newAuthFixture(t *testing.T) authFixture {
+	// 标记为测试辅助函数，使依赖初始化失败定位到具体测试。
+	t.Helper()
+	openAIClient, err := openaiupstream.NewClient(
+		openaiupstream.NewHTTPClient(time.Second),
+		"aster-gateway/test",
+	)
+	if err != nil {
+		t.Fatalf("new OpenAI client: %v", err)
+	}
+	return newAuthFixtureWithOpenAI(t, openAIClient)
+}
+
+// newAuthFixtureWithOpenAI 创建注入指定 OpenAI 客户端的完整认证夹具。
+func newAuthFixtureWithOpenAI(t *testing.T, openAIClient *openaiupstream.Client) authFixture {
 	// 标记为测试辅助函数，使依赖初始化失败定位到具体测试。
 	t.Helper()
 	// 1. 创建并迁移每个测试独享的内存数据库。
@@ -109,6 +124,7 @@ func newAuthFixture(t *testing.T) authFixture {
 		Identity:         service,
 		APITokens:        apiTokens,
 		ProviderChannels: providerChannels,
+		OpenAI:           openAIClient,
 	})
 	return authFixture{
 		handler:          handler,

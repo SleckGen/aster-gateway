@@ -1,0 +1,269 @@
+package openai
+
+import (
+	"bytes"
+	"context"
+	"encoding/json"
+	"errors"
+	"io"
+	"net"
+	"net/http"
+	"sort"
+	"strconv"
+	"strings"
+	"time"
+
+	"aster-gateway/internal/provider"
+)
+
+// 上游响应和诊断字段边界常量防止异常服务耗尽资源。
+const (
+	// maxResponseBytes 是模型列表成功响应允许的最大字节数。
+	maxResponseBytes = 2 << 20
+	// maxErrorResponseBytes 是错误对象解析允许的最大字节数。
+	maxErrorResponseBytes = 64 << 10
+	// maxDiagnosticTokenBytes 是上游诊断标识允许的最大字节数。
+	maxDiagnosticTokenBytes = 128
+)
+
+// HTTPDoer 抽象发送单个 HTTP 请求所需的最小能力。
+type HTTPDoer interface {
+	// Do 发送请求并返回响应。
+	Do(*http.Request) (*http.Response, error)
+}
+
+// Client 调用 OpenAI 官方 API 并验证响应契约。
+type Client struct {
+	// httpClient 是带超时和重定向策略的请求执行器。
+	httpClient HTTPDoer
+	// userAgent 标识当前网关版本但不包含渠道或凭据信息。
+	userAgent string
+}
+
+// modelsEnvelope 是官方模型列表的顶层响应结构。
+type modelsEnvelope struct {
+	// Object 必须固定为 list。
+	Object string `json:"object"`
+	// Data 延迟解析以区分缺失、null 和合法数组。
+	Data json.RawMessage `json:"data"`
+}
+
+// upstreamErrorEnvelope 只接收允许用于分类的错误字段。
+type upstreamErrorEnvelope struct {
+	// Error 包含官方错误对象。
+	Error struct {
+		// Type 是机器可读错误类型。
+		Type string `json:"type"`
+		// Code 是可能为字符串或数值的机器可读错误码。
+		Code any `json:"code"`
+	} `json:"error"`
+}
+
+// NewHTTPClient 创建带总超时且拒绝重定向的生产上游客户端。
+func NewHTTPClient(timeout time.Duration) *http.Client {
+	// ErrUseLastResponse 保留首个重定向响应但绝不向目标地址转发 Authorization。
+	return &http.Client{
+		Timeout: timeout,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
+// NewClient 校验请求执行器和 User-Agent 后创建 OpenAI 适配器。
+func NewClient(httpClient HTTPDoer, userAgent string) (*Client, error) {
+	// 依赖必须在服务启动阶段完整注入。
+	if httpClient == nil {
+		return nil, errors.New("OpenAI HTTP client must not be nil")
+	}
+	userAgent = strings.TrimSpace(userAgent)
+	if userAgent == "" || !validHeaderValue(userAgent) {
+		return nil, errors.New("OpenAI User-Agent must be a printable ASCII value")
+	}
+	return &Client{httpClient: httpClient, userAgent: userAgent}, nil
+}
+
+// ListModels 使用渠道 API Key 读取并规范化当前可访问模型。
+func (c *Client) ListModels(ctx context.Context, channel provider.ResolvedChannel) ([]Model, error) {
+	// 1. 只接受 OpenAI 渠道和非空内部凭据。
+	if channel.Channel.Provider != provider.KindOpenAI {
+		return nil, &Error{Kind: ErrInvalidResponse}
+	}
+	if channel.Credential == "" {
+		return nil, &Error{Kind: ErrAuthentication}
+	}
+	// 2. 构造无查询参数和请求体的官方模型列表请求。
+	endpoint := strings.TrimRight(channel.Channel.BaseURL, "/") + "/models"
+	request, err := http.NewRequestWithContext(ctx, http.MethodGet, endpoint, nil)
+	if err != nil {
+		return nil, &Error{Kind: ErrInvalidResponse}
+	}
+	request.Header.Set("Authorization", "Bearer "+channel.Credential)
+	request.Header.Set("Accept", "application/json")
+	request.Header.Set("User-Agent", c.userAgent)
+
+	// 3. 发送请求并把网络与超时失败转换为稳定分类。
+	response, err := c.httpClient.Do(request)
+	if err != nil {
+		if isTimeout(ctx, err) {
+			return nil, &Error{Kind: ErrTimeout}
+		}
+		return nil, &Error{Kind: ErrUnavailable}
+	}
+	defer response.Body.Close()
+
+	// 4. 非 200 响应只提取经过限制的机器可读诊断字段。
+	if response.StatusCode != http.StatusOK {
+		return nil, readUpstreamError(response)
+	}
+	// 5. 读取带硬上限的成功响应。
+	body, err := readLimited(response.Body, maxResponseBytes)
+	if err != nil {
+		return nil, &Error{Kind: ErrInvalidResponse}
+	}
+	// 6. 解析顶层对象并拒绝尾随 JSON。
+	var envelope modelsEnvelope
+	if err := decodeSingleJSON(body, &envelope); err != nil ||
+		envelope.Object != "list" ||
+		len(envelope.Data) == 0 ||
+		bytes.Equal(bytes.TrimSpace(envelope.Data), []byte("null")) {
+		return nil, &Error{Kind: ErrInvalidResponse}
+	}
+	// 7. 校验每个模型字段，按 ID 去重并稳定排序。
+	var upstreamModels []Model
+	if err := json.Unmarshal(envelope.Data, &upstreamModels); err != nil {
+		return nil, &Error{Kind: ErrInvalidResponse}
+	}
+	models := make([]Model, 0, len(upstreamModels))
+	seen := make(map[string]struct{}, len(upstreamModels))
+	for _, model := range upstreamModels {
+		if model.ID == "" || model.Object != "model" || model.Created < 0 || model.OwnedBy == "" {
+			return nil, &Error{Kind: ErrInvalidResponse}
+		}
+		if _, exists := seen[model.ID]; exists {
+			continue
+		}
+		seen[model.ID] = struct{}{}
+		models = append(models, model)
+	}
+	sort.Slice(models, func(i, j int) bool {
+		return models[i].ID < models[j].ID
+	})
+	return models, nil
+}
+
+// readUpstreamError 将非成功状态转换为安全上游错误。
+func readUpstreamError(response *http.Response) error {
+	// 1. 按状态码确定不依赖响应正文的稳定分类。
+	kind := ErrInvalidResponse
+	switch {
+	case response.StatusCode == http.StatusUnauthorized || response.StatusCode == http.StatusForbidden:
+		kind = ErrAuthentication
+	case response.StatusCode == http.StatusTooManyRequests:
+		kind = ErrRateLimited
+	case response.StatusCode >= 500:
+		kind = ErrUnavailable
+	}
+	// 2. 请求标识必须符合安全令牌限制才允许进入日志错误。
+	upstreamErr := &Error{
+		Kind:       kind,
+		StatusCode: response.StatusCode,
+		RequestID:  safeDiagnosticToken(response.Header.Get("x-request-id")),
+	}
+	// 3. 错误正文解析失败不改变已经确定的分类。
+	body, err := readLimited(response.Body, maxErrorResponseBytes)
+	if err != nil {
+		return upstreamErr
+	}
+	var envelope upstreamErrorEnvelope
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return upstreamErr
+	}
+	upstreamErr.Type = safeDiagnosticToken(envelope.Error.Type)
+	upstreamErr.Code = safeDiagnosticToken(errorCodeString(envelope.Error.Code))
+	return upstreamErr
+}
+
+// readLimited 读取最多 limit 字节并拒绝超限内容。
+func readLimited(source io.Reader, limit int64) ([]byte, error) {
+	// 多读取一个字节用于可靠区分恰好达到上限和已经超限。
+	body, err := io.ReadAll(io.LimitReader(source, limit+1))
+	if err != nil {
+		return nil, err
+	}
+	if int64(len(body)) > limit {
+		return nil, errors.New("upstream response exceeds limit")
+	}
+	return body, nil
+}
+
+// decodeSingleJSON 解码单个 JSON 值并拒绝尾随内容。
+func decodeSingleJSON(body []byte, destination any) error {
+	// 1. 解析主 JSON 值，同时允许官方未来增加未知字段。
+	decoder := json.NewDecoder(bytes.NewReader(body))
+	if err := decoder.Decode(destination); err != nil {
+		return err
+	}
+	// 2. 第二次解码必须得到 EOF。
+	if err := decoder.Decode(&struct{}{}); !errors.Is(err, io.EOF) {
+		if err == nil {
+			return errors.New("unexpected trailing JSON")
+		}
+		return err
+	}
+	return nil
+}
+
+// isTimeout 判断请求失败是否由上下文或网络超时导致。
+func isTimeout(ctx context.Context, err error) bool {
+	// 上下文截止时间和实现 net.Error 的超时都映射为同一分类。
+	if errors.Is(ctx.Err(), context.DeadlineExceeded) || errors.Is(err, context.DeadlineExceeded) {
+		return true
+	}
+	var networkErr net.Error
+	return errors.As(err, &networkErr) && networkErr.Timeout()
+}
+
+// safeDiagnosticToken 只保留短 ASCII 机器标识，拒绝任意上游文本进入日志。
+func safeDiagnosticToken(value string) string {
+	// 长度、空白和允许字符必须全部满足。
+	if value == "" || len(value) > maxDiagnosticTokenBytes {
+		return ""
+	}
+	for _, character := range value {
+		if !((character >= 'a' && character <= 'z') ||
+			(character >= 'A' && character <= 'Z') ||
+			(character >= '0' && character <= '9') ||
+			character == '_' ||
+			character == '-' ||
+			character == '.') {
+			return ""
+		}
+	}
+	return value
+}
+
+// errorCodeString 把允许的字符串或数值错误码转换为候选诊断标识。
+func errorCodeString(value any) string {
+	// JSON 数值默认解码为 float64，只接受无小数整数。
+	switch typed := value.(type) {
+	case string:
+		return typed
+	case float64:
+		if typed == float64(int64(typed)) {
+			return strconv.FormatInt(int64(typed), 10)
+		}
+	}
+	return ""
+}
+
+// validHeaderValue 判断 User-Agent 是否只包含可打印 ASCII。
+func validHeaderValue(value string) bool {
+	// 控制字符和非 ASCII 字节会导致请求头不稳定，因此启动时拒绝。
+	for _, character := range value {
+		if character < 0x20 || character > 0x7e {
+			return false
+		}
+	}
+	return true
+}

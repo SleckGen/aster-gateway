@@ -29,21 +29,25 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.Security.ProviderCredentialKey) != 32 {
 		t.Fatalf("unexpected provider credential key length: %d", len(cfg.Security.ProviderCredentialKey))
 	}
+	if cfg.Upstream.RequestTimeout != 15*time.Second {
+		t.Fatalf("unexpected upstream config: %+v", cfg.Upstream)
+	}
 }
 
 // TestLoadOverrides 验证显式环境值会覆盖对应默认配置。
 func TestLoadOverrides(t *testing.T) {
 	// Arrange：构造生产环境所需的合法覆盖集合。
 	values := map[string]string{
-		"APP_ENV":                 "production",
-		"AUTH_JWT_SECRET":         "production-secret-with-at-least-32-bytes",
-		"PROVIDER_CREDENTIAL_KEY": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
-		"HTTP_ADDR":               "0.0.0.0:9000",
-		"HTTP_SHUTDOWN_TIMEOUT":   "15s",
-		"LOG_LEVEL":               "debug",
-		"DATABASE_DSN":            "file:data/gateway.db",
-		"DATABASE_MAX_OPEN_CONNS": "4",
-		"DATABASE_MAX_IDLE_CONNS": "2",
+		"APP_ENV":                  "production",
+		"AUTH_JWT_SECRET":          "production-secret-with-at-least-32-bytes",
+		"PROVIDER_CREDENTIAL_KEY":  "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
+		"PROVIDER_REQUEST_TIMEOUT": "45s",
+		"HTTP_ADDR":                "0.0.0.0:9000",
+		"HTTP_SHUTDOWN_TIMEOUT":    "15s",
+		"LOG_LEVEL":                "debug",
+		"DATABASE_DSN":             "file:data/gateway.db",
+		"DATABASE_MAX_OPEN_CONNS":  "4",
+		"DATABASE_MAX_IDLE_CONNS":  "2",
 	}
 	// Act：通过可注入查询函数加载覆盖值。
 	cfg, err := Load(func(key string) (string, bool) {
@@ -62,6 +66,9 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if string(cfg.Security.ProviderCredentialKey) != "abcdefghijklmnopqrstuvwxyz012345" {
 		t.Fatal("provider credential key was not decoded")
+	}
+	if cfg.Upstream.RequestTimeout != 45*time.Second {
+		t.Fatalf("upstream override not applied: %+v", cfg.Upstream)
 	}
 }
 
@@ -96,6 +103,24 @@ func TestLoadRejectsInvalidProviderCredentialKey(t *testing.T) {
 		// Assert：错误只说明配置约束。
 		if err == nil || !strings.Contains(err.Error(), "PROVIDER_CREDENTIAL_KEY") {
 			t.Fatalf("Load() error = %v", err)
+		}
+	}
+}
+
+// TestLoadValidatesProviderRequestTimeout 验证上游请求时限边界。
+func TestLoadValidatesProviderRequestTimeout(t *testing.T) {
+	// Arrange：准备无法解析、过短和过长三类配置。
+	for _, value := range []string{"later", "500ms", "3m"} {
+		// Act：加载单一错误覆盖值。
+		_, err := Load(func(key string) (string, bool) {
+			if key == "PROVIDER_REQUEST_TIMEOUT" {
+				return value, true
+			}
+			return "", false
+		})
+		// Assert：聚合错误必须标识对应配置键。
+		if err == nil || !strings.Contains(err.Error(), "PROVIDER_REQUEST_TIMEOUT") {
+			t.Fatalf("Load(%q) error = %v", value, err)
 		}
 	}
 }

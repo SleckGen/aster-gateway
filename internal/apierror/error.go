@@ -14,6 +14,8 @@ const (
 	CodeChannelNameConflict = "channel_name_conflict"
 	// CodeChannelNotFound 表示指定的服务商渠道不存在。
 	CodeChannelNotFound = "channel_not_found"
+	// CodeChannelDisabled 表示服务商渠道当前未启用。
+	CodeChannelDisabled = "channel_disabled"
 	// CodeForbidden 表示当前身份没有执行操作所需的角色权限。
 	CodeForbidden = "forbidden"
 	// CodeInternal 表示不应向客户端暴露细节的内部错误。
@@ -28,6 +30,16 @@ const (
 	CodeNotReady = "service_not_ready"
 	// CodeRouteNotFound 表示请求路径不存在。
 	CodeRouteNotFound = "route_not_found"
+	// CodeProviderAuthenticationFailed 表示上游拒绝渠道凭据。
+	CodeProviderAuthenticationFailed = "provider_authentication_failed"
+	// CodeProviderInvalidResponse 表示上游响应不符合协议契约。
+	CodeProviderInvalidResponse = "provider_invalid_response"
+	// CodeProviderRateLimited 表示上游模型发现受到限流。
+	CodeProviderRateLimited = "provider_rate_limited"
+	// CodeProviderTimeout 表示上游调用超过请求时限。
+	CodeProviderTimeout = "provider_timeout"
+	// CodeProviderUnavailable 表示上游连接或服务暂时不可用。
+	CodeProviderUnavailable = "provider_unavailable"
 	// CodeTokenNotFound 表示指定的下游 API 令牌不存在。
 	CodeTokenNotFound = "api_token_not_found"
 	// CodeTokenOwnerUnavailable 表示令牌所属用户不存在或已被禁用。

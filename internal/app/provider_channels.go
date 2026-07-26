@@ -10,6 +10,7 @@ import (
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/provider"
+	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
 // createProviderChannelRequest 是管理员创建上游渠道的请求。
@@ -32,6 +33,14 @@ type providerChannelsResponse struct {
 	Data []provider.Channel `json:"data"`
 }
 
+// providerModelsResponse 包装指定渠道实时发现的模型集合。
+type providerModelsResponse struct {
+	// ChannelID 是本次模型发现使用的渠道。
+	ChannelID string `json:"channel_id"`
+	// Data 是按模型 ID 稳定排序的官方模型元数据。
+	Data []openaiupstream.Model `json:"data"`
+}
+
 // updateProviderChannelStatusRequest 是管理员切换渠道状态的请求。
 type updateProviderChannelStatusRequest struct {
 	// Status 是目标启用或禁用状态。
@@ -50,6 +59,7 @@ func registerProviderChannelRoutes(
 	logger *slog.Logger,
 	identityService *identity.Service,
 	channelService *provider.Service,
+	openAIClient *openaiupstream.Client,
 ) {
 	// 1. 集合路由根据方法分派列表和创建操作。
 	mux.HandleFunc("/api/v1/admin/channels", func(w http.ResponseWriter, r *http.Request) {
@@ -113,6 +123,34 @@ func registerProviderChannelRoutes(
 				httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
 				return
 			}
+			// models 使用 GET 实时读取启用渠道可访问的官方模型。
+			if parts[1] == "models" {
+				if r.Method != http.MethodGet {
+					w.Header().Set("Allow", http.MethodGet)
+					httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+					return
+				}
+				if openAIClient == nil {
+					httpx.WriteError(w, errors.New("OpenAI upstream client is unavailable"))
+					return
+				}
+				resolved, err := channelService.Resolve(r.Context(), parts[0])
+				if err != nil {
+					writeProviderChannelError(w, logger, err)
+					return
+				}
+				models, err := openAIClient.ListModels(r.Context(), resolved)
+				if err != nil {
+					writeOpenAIError(w, logger, err)
+					return
+				}
+				w.Header().Set("Cache-Control", "no-store")
+				httpx.WriteJSON(w, http.StatusOK, providerModelsResponse{
+					ChannelID: resolved.Channel.ID,
+					Data:      models,
+				})
+				return
+			}
 			// status 使用 PATCH 并返回更新后的公开实体。
 			if parts[1] == "status" {
 				if r.Method != http.MethodPatch {
@@ -165,6 +203,8 @@ func writeProviderChannelError(w http.ResponseWriter, logger *slog.Logger, err e
 	switch {
 	case errors.Is(err, provider.ErrChannelNotFound):
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
+	case errors.Is(err, provider.ErrChannelDisabled):
+		httpx.WriteError(w, apierror.New(http.StatusConflict, apierror.CodeChannelDisabled, "provider channel is disabled"))
 	case errors.Is(err, provider.ErrNameConflict):
 		httpx.WriteError(w, apierror.New(http.StatusConflict, apierror.CodeChannelNameConflict, "provider channel name already exists"))
 	case errors.As(err, &validationErr):
@@ -172,6 +212,51 @@ func writeProviderChannelError(w http.ResponseWriter, logger *slog.Logger, err e
 	default:
 		// 未知错误只记录安全错误链，领域实现不会把凭据拼入错误。
 		logger.Error("provider channel operation failed", "error", err)
+		httpx.WriteError(w, err)
+	}
+}
+
+// writeOpenAIError 把 OpenAI 适配器错误映射为稳定管理 API 契约。
+func writeOpenAIError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	// 所有上游诊断只进入服务端日志，公开响应使用固定文案。
+	switch {
+	case errors.Is(err, openaiupstream.ErrAuthentication):
+		logger.Warn("OpenAI model discovery authentication failed", "error", err)
+		httpx.WriteError(w, apierror.New(
+			http.StatusBadGateway,
+			apierror.CodeProviderAuthenticationFailed,
+			"provider authentication failed",
+		))
+	case errors.Is(err, openaiupstream.ErrRateLimited):
+		logger.Warn("OpenAI model discovery rate limited", "error", err)
+		httpx.WriteError(w, apierror.New(
+			http.StatusBadGateway,
+			apierror.CodeProviderRateLimited,
+			"provider rate limited",
+		))
+	case errors.Is(err, openaiupstream.ErrTimeout):
+		logger.Warn("OpenAI model discovery timed out", "error", err)
+		httpx.WriteError(w, apierror.New(
+			http.StatusGatewayTimeout,
+			apierror.CodeProviderTimeout,
+			"provider request timed out",
+		))
+	case errors.Is(err, openaiupstream.ErrUnavailable):
+		logger.Warn("OpenAI model discovery unavailable", "error", err)
+		httpx.WriteError(w, apierror.New(
+			http.StatusBadGateway,
+			apierror.CodeProviderUnavailable,
+			"provider unavailable",
+		))
+	case errors.Is(err, openaiupstream.ErrInvalidResponse):
+		logger.Warn("OpenAI model discovery returned invalid response", "error", err)
+		httpx.WriteError(w, apierror.New(
+			http.StatusBadGateway,
+			apierror.CodeProviderInvalidResponse,
+			"provider returned invalid response",
+		))
+	default:
+		logger.Error("OpenAI model discovery failed", "error", err)
 		httpx.WriteError(w, err)
 	}
 }

@@ -5,10 +5,13 @@ import (
 	"encoding/json"
 	"fmt"
 	"net/http"
+	"net/http/httptest"
 	"strings"
+	"sync/atomic"
 	"testing"
 
 	"aster-gateway/internal/provider"
+	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
 // TestAdminProviderChannelLifecycle 验证渠道创建、启用、解析、轮换和列表安全性。
@@ -98,13 +101,18 @@ func TestOperatorCannotManageProviderChannels(t *testing.T) {
 
 	// Act / Assert：列表和创建都在领域服务前被 RBAC 拒绝。
 	for _, candidate := range []struct {
+		// method 是待验证的管理请求方法。
 		method string
-		body   string
+		// path 是集合或模型发现管理路径。
+		path string
+		// body 是创建请求使用的可选 JSON。
+		body string
 	}{
-		{method: http.MethodGet},
-		{method: http.MethodPost, body: body},
+		{method: http.MethodGet, path: "/api/v1/admin/channels"},
+		{method: http.MethodPost, path: "/api/v1/admin/channels", body: body},
+		{method: http.MethodGet, path: "/api/v1/admin/channels/00112233445566778899aabbccddeeff/models"},
 	} {
-		recorder := request(fixture.handler, candidate.method, "/api/v1/admin/channels", candidate.body, operatorToken)
+		recorder := request(fixture.handler, candidate.method, candidate.path, candidate.body, operatorToken)
 		if recorder.Code != http.StatusForbidden || !strings.Contains(recorder.Body.String(), `"code":"forbidden"`) {
 			t.Fatalf("%s response = %d %s", candidate.method, recorder.Code, recorder.Body.String())
 		}
@@ -149,6 +157,133 @@ func TestProviderChannelValidationAndNotFound(t *testing.T) {
 	)
 	if notFound.Code != http.StatusNotFound || !strings.Contains(notFound.Body.String(), `"code":"channel_not_found"`) {
 		t.Fatalf("not found response = %d %s", notFound.Code, notFound.Body.String())
+	}
+}
+
+// TestAdminDiscoversOpenAIModels 验证禁用检查、官方请求和安全模型响应。
+func TestAdminDiscoversOpenAIModels(t *testing.T) {
+	// Arrange：启动 TLS 模拟上游并注入信任其证书的客户端。
+	credential := "test-openai-model-discovery-key"
+	var calls atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		calls.Add(1)
+		if r.Method != http.MethodGet ||
+			r.URL.Path != "/v1/models" ||
+			r.Header.Get("Authorization") != "Bearer "+credential ||
+			r.Header.Get("Accept") != "application/json" {
+			t.Errorf("unexpected upstream request: %s %s %+v", r.Method, r.URL.String(), r.Header)
+		}
+		_, _ = w.Write([]byte(`{
+			"object":"list",
+			"data":[
+				{"id":"model-z","object":"model","created":2,"owned_by":"openai"},
+				{"id":"model-a","object":"model","created":1,"owned_by":"openai"}
+			]
+		}`))
+	}))
+	t.Cleanup(upstream.Close)
+	openAIClient, err := openaiupstream.NewClient(upstream.Client(), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("openai.NewClient() error = %v", err)
+	}
+	fixture := newAuthFixtureWithOpenAI(t, openAIClient)
+	adminToken := performLogin(t, fixture.handler, "admin@example.com", "administrator-password").AccessToken
+	createBody := fmt.Sprintf(
+		`{"name":"Discovery","provider":"openai","base_url":%q,"credential":%q}`,
+		upstream.URL+"/v1",
+		credential,
+	)
+	createdRecorder := request(fixture.handler, http.MethodPost, "/api/v1/admin/channels", createBody, adminToken)
+	if createdRecorder.Code != http.StatusCreated {
+		t.Fatalf("create response = %d %s", createdRecorder.Code, createdRecorder.Body.String())
+	}
+	var channel provider.Channel
+	if err := json.NewDecoder(createdRecorder.Body).Decode(&channel); err != nil {
+		t.Fatalf("decode channel: %v", err)
+	}
+	modelsPath := "/api/v1/admin/channels/" + channel.ID + "/models"
+
+	// Act / Assert：禁用渠道在网络调用前返回 409。
+	disabled := request(fixture.handler, http.MethodGet, modelsPath, "", adminToken)
+	if disabled.Code != http.StatusConflict ||
+		!strings.Contains(disabled.Body.String(), `"code":"channel_disabled"`) ||
+		calls.Load() != 0 {
+		t.Fatalf("disabled response = %d %s, calls = %d", disabled.Code, disabled.Body.String(), calls.Load())
+	}
+
+	// Act：启用后实时发现模型。
+	statusPath := "/api/v1/admin/channels/" + channel.ID + "/status"
+	if enabled := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"active"}`, adminToken); enabled.Code != http.StatusOK {
+		t.Fatalf("enable response = %d %s", enabled.Code, enabled.Body.String())
+	}
+	discovered := request(fixture.handler, http.MethodGet, modelsPath, "", adminToken)
+
+	// Assert：响应禁止缓存、模型稳定排序且所有表面均不泄露凭据。
+	if discovered.Code != http.StatusOK ||
+		discovered.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(discovered.Body.String(), `"channel_id":"`+channel.ID+`"`) {
+		t.Fatalf("models response = %d %s", discovered.Code, discovered.Body.String())
+	}
+	var payload providerModelsResponse
+	if err := json.NewDecoder(discovered.Body).Decode(&payload); err != nil {
+		t.Fatalf("decode models response: %v", err)
+	}
+	if len(payload.Data) != 2 || payload.Data[0].ID != "model-a" || payload.Data[1].ID != "model-z" {
+		t.Fatalf("models payload = %+v", payload)
+	}
+	assertProviderCredentialAbsent(t, discovered.Body.String(), fixture.logs.String(), credential)
+}
+
+// TestOpenAIModelDiscoveryErrorIsSanitized 验证上游认证错误映射和日志脱敏。
+func TestOpenAIModelDiscoveryErrorIsSanitized(t *testing.T) {
+	// Arrange：模拟包含敏感消息但带安全 request ID 的 401 上游。
+	credential := "test-openai-invalid-key"
+	upstreamMessage := "account-specific sensitive detail"
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		w.Header().Set("x-request-id", "req_safe-123")
+		w.WriteHeader(http.StatusUnauthorized)
+		_, _ = w.Write([]byte(`{"error":{"message":"` + upstreamMessage + `","type":"invalid_request_error","code":"invalid_api_key"}}`))
+	}))
+	t.Cleanup(upstream.Close)
+	openAIClient, err := openaiupstream.NewClient(upstream.Client(), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("openai.NewClient() error = %v", err)
+	}
+	fixture := newAuthFixtureWithOpenAI(t, openAIClient)
+	adminToken := performLogin(t, fixture.handler, "admin@example.com", "administrator-password").AccessToken
+	body := fmt.Sprintf(
+		`{"name":"Rejected","provider":"openai","base_url":%q,"credential":%q,"status":"active"}`,
+		upstream.URL,
+		credential,
+	)
+	created := request(fixture.handler, http.MethodPost, "/api/v1/admin/channels", body, adminToken)
+	var channel provider.Channel
+	if created.Code != http.StatusCreated {
+		t.Fatalf("create response = %d %s", created.Code, created.Body.String())
+	}
+	if err := json.NewDecoder(created.Body).Decode(&channel); err != nil {
+		t.Fatalf("decode channel: %v", err)
+	}
+
+	// Act：请求模型发现。
+	recorder := request(
+		fixture.handler,
+		http.MethodGet,
+		"/api/v1/admin/channels/"+channel.ID+"/models",
+		"",
+		adminToken,
+	)
+
+	// Assert：公开响应固定，日志只保留安全诊断字段。
+	if recorder.Code != http.StatusBadGateway ||
+		!strings.Contains(recorder.Body.String(), `"code":"provider_authentication_failed"`) {
+		t.Fatalf("response = %d %s", recorder.Code, recorder.Body.String())
+	}
+	if !strings.Contains(fixture.logs.String(), "req_safe-123") ||
+		strings.Contains(fixture.logs.String(), upstreamMessage) ||
+		strings.Contains(fixture.logs.String(), credential) ||
+		strings.Contains(recorder.Body.String(), upstreamMessage) {
+		t.Fatalf("unsafe logs or response: logs=%s response=%s", fixture.logs.String(), recorder.Body.String())
 	}
 }
 

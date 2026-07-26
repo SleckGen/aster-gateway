@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌生命周期和上游服务商渠道加密存储。真实模型接口适配、智能路由和额度管理将在后续里程碑中逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储和 OpenAI 官方模型发现。模型请求转发、智能路由和额度管理将在后续里程碑中逐步实现。
 
 ## 项目结构
 
@@ -17,6 +17,7 @@ internal/httpx/   HTTP JSON 响应工具
 internal/identity/ 用户、密码、JWT 与认证服务
 internal/provider/ 服务商渠道领域
 internal/storage/ 数据库连接与迁移
+internal/upstream/ 官方上游协议适配器
 frontend/         React 和 TypeScript 前端应用
 .github/          持续集成配置
 ```
@@ -67,6 +68,7 @@ curl http://127.0.0.1:8080/readyz
 | `AUTH_BOOTSTRAP_ADMIN_EMAIL` | 空 | 首位管理员邮箱，必须与密码同时配置 |
 | `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | 空 | 首位管理员密码，长度 12 到 72 字节 |
 | `PROVIDER_CREDENTIAL_KEY` | 开发环境专用值 | 标准 Base64 编码的 32 字节上游凭据主密钥，生产环境必须显式配置 |
+| `PROVIDER_REQUEST_TIMEOUT` | `15s` | 单次模型服务商 HTTP 请求总超时，允许 1 秒到 2 分钟 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
 
@@ -97,12 +99,15 @@ go run ./cmd/server
 | `POST` | `/api/v1/admin/channels` | `admin` | 创建渠道并加密保存凭据 |
 | `PATCH` | `/api/v1/admin/channels/{id}/status` | `admin` | 启用或禁用渠道 |
 | `PUT` | `/api/v1/admin/channels/{id}/credential` | `admin` | 轮换渠道加密凭据 |
+| `GET` | `/api/v1/admin/channels/{id}/models` | `admin` | 实时发现启用渠道可访问的 OpenAI 模型 |
 
 受保护接口使用 `Authorization: Bearer <access_token>`。访问令牌是短期 JWT；服务会在每次请求中重新确认数据库用户仍处于启用状态。
 
 下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口只返回公开前缀、状态、过期时间和使用时间。请在创建后立即把完整令牌保存到安全的密钥管理系统。
 
-服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。新渠道默认禁用；Day 05 不会连接上游验证凭据，正式调用将在后续适配器里实现。
+服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。新渠道默认禁用，管理员确认配置后才能显式启用。
+
+启用的 `openai` 渠道可以通过模型发现接口调用官方 `GET /models`。请求使用 Bearer API Key、受配置超时限制并拒绝重定向；返回模型以当前渠道凭据实际可访问的集合为准，不硬编码“最新模型”。模型发现结果不会写入数据库。
 
 ## 启动前端
 
@@ -146,6 +151,8 @@ make check
 - API 令牌仅一次展示，数据库只保存不可逆摘要。
 - 服务商渠道创建、列表、启停和凭据轮换。
 - 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
+- OpenAI 官方 API Key 鉴权和实时模型发现。
+- 上游超时、限流、认证、不可用及异常响应的稳定错误映射。
 - React/TypeScript 运维界面基础。
 - Go 单元测试和静态检查。
 - 前端类型检查与生产构建。
@@ -154,7 +161,7 @@ make check
 
 ## 安全边界
 
-当前里程碑允许管理员保存明确授权的模型服务商 API 凭据，但不会连接上游或发起模型调用，也不包含消费者账号池。已经实现的下游 API 令牌用于授权应用调用网关，不代表任何上游模型账户。主密钥轮换、调用审计和流量限制将在对应设计完成后实现。登录与令牌速率限制计划在 Day 14 完成；在此之前不要把服务直接暴露到不可信公网。
+当前里程碑允许管理员保存明确授权的模型服务商 API 凭据，并仅在管理员主动发现模型时连接 OpenAI 官方接口；尚不转发任何生成请求，也不包含消费者账号池。已经实现的下游 API 令牌用于授权应用调用网关，不代表任何上游模型账户。主密钥轮换、完整 SSRF 防护、调用审计和流量限制将在对应设计完成后实现。登录与令牌速率限制计划在 Day 14 完成；在此之前不要把服务直接暴露到不可信公网。
 
 ## 开发方式
 

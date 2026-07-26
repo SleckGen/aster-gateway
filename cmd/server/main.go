@@ -19,6 +19,7 @@ import (
 	"aster-gateway/internal/logging"
 	"aster-gateway/internal/provider"
 	"aster-gateway/internal/storage/sqlstore"
+	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
 // main 加载配置和日志器，建立信号上下文并运行服务。
@@ -121,8 +122,16 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize provider channel service: %w", err)
 	}
+	// 8. 创建拒绝重定向且受总超时约束的 OpenAI 官方客户端。
+	openAIClient, err := openaiupstream.NewClient(
+		openaiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+		"aster-gateway/"+cfg.App.Version,
+	)
+	if err != nil {
+		return fmt.Errorf("initialize OpenAI upstream client: %w", err)
+	}
 
-	// 8. 组装 HTTP 服务器、路由依赖和生命周期超时。
+	// 9. 组装 HTTP 服务器、路由依赖和生命周期超时。
 	server := &http.Server{
 		Addr: cfg.HTTP.Addr,
 		Handler: app.NewHandler(app.Dependencies{
@@ -132,6 +141,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 			Identity:         identityService,
 			APITokens:        apiTokenService,
 			ProviderChannels: providerChannelService,
+			OpenAI:           openAIClient,
 		}),
 		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
 		ReadTimeout:       cfg.HTTP.ReadTimeout,
@@ -141,13 +151,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	// serveErr 缓冲监听协程的唯一终止结果，避免关闭流程阻塞协程。
 	serveErr := make(chan error, 1)
-	// 9. 在独立协程中启动阻塞的 HTTP 监听。
+	// 10. 在独立协程中启动阻塞的 HTTP 监听。
 	go func() {
 		logger.Info("http server listening", "address", cfg.HTTP.Addr, "environment", cfg.App.Env, "version", cfg.App.Version)
 		serveErr <- server.ListenAndServe()
 	}()
 
-	// 10. 等待监听失败、服务器关闭或操作系统终止信号。
+	// 11. 等待监听失败、服务器关闭或操作系统终止信号。
 	select {
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -158,13 +168,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("shutdown requested")
 	}
 
-	// 11. 在独立超时上下文中停止接受新请求并等待活跃请求完成。
+	// 12. 在独立超时上下文中停止接受新请求并等待活跃请求完成。
 	shutdownCtx, cancel := context.WithTimeout(context.Background(), cfg.HTTP.ShutdownTimeout)
 	defer cancel()
 	if err := server.Shutdown(shutdownCtx); err != nil {
 		return fmt.Errorf("shutdown HTTP server: %w", err)
 	}
-	// 12. 回收监听协程，并忽略正常的 ServerClosed 结果。
+	// 13. 回收监听协程，并忽略正常的 ServerClosed 结果。
 	if err := <-serveErr; err != nil && !errors.Is(err, http.ErrServerClosed) {
 		return fmt.Errorf("serve HTTP during shutdown: %w", err)
 	}
