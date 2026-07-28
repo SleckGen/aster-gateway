@@ -6,6 +6,7 @@ import (
 	"io"
 	"log/slog"
 	"net/http"
+	"time"
 
 	"aster-gateway/internal/apierror"
 	"aster-gateway/internal/apitoken"
@@ -43,8 +44,10 @@ type Dependencies struct {
 	APITokens *apitoken.Service
 	// ProviderChannels 提供上游服务商渠道管理能力。
 	ProviderChannels *provider.Service
-	// OpenAI 提供官方 OpenAI 模型发现和非流式聊天能力。
+	// OpenAI 提供官方 OpenAI 模型发现及非流式和流式聊天能力。
 	OpenAI *openaiupstream.Client
+	// WriteTimeout 限制每次实际响应写入客户端占用连接的时间。
+	WriteTimeout time.Duration
 }
 
 // healthResponse 是存活检查的公开响应。
@@ -100,14 +103,21 @@ func NewHandler(dependencies Dependencies) http.Handler {
 	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
 	registerProviderChannelRoutes(mux, logger, dependencies.Identity, dependencies.ProviderChannels, dependencies.OpenAI)
 	// 4. 注册使用下游 API Token 的公共模型调用接口。
-	registerChatCompletionRoutes(mux, logger, dependencies.APITokens, dependencies.ProviderChannels, dependencies.OpenAI)
+	registerChatCompletionRoutes(
+		mux,
+		logger,
+		dependencies.APITokens,
+		dependencies.ProviderChannels,
+		dependencies.OpenAI,
+		dependencies.WriteTimeout,
+	)
 	// 5. 最后注册兜底 404，确保管理接口错误契约统一。
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})
 
-	// 6. 先应用访问日志，再让正文限制包装保留底层 net/http 连接控制能力。
-	return limitChatCompletionBody(accessLog(logger, mux))
+	// 6. 先应用访问日志和惰性写入时限，再让聊天请求准备层访问原始 net/http 连接能力。
+	return prepareChatCompletionRequest(accessLog(logger, mux, dependencies.WriteTimeout))
 }
 
 // method 把单个 HTTP 方法约束包装为可复用的 HandlerFunc。

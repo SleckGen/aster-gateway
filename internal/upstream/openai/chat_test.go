@@ -46,7 +46,43 @@ func TestParseChatCompletionRequestPreservesCompatibleFields(t *testing.T) {
 	}
 }
 
-// TestParseChatCompletionRequestRejectsInvalidContracts 验证所有本地非流式守卫。
+// TestParseChatCompletionRequestAcceptsStreamingContract 验证流式字段保持原始语义。
+func TestParseChatCompletionRequestAcceptsStreamingContract(t *testing.T) {
+	// Arrange：请求包含官方流式选项、未知扩展字段和大整数。
+	body := `{
+		"model":"gpt-test",
+		"messages":[{"role":"user","content":"hello"}],
+		"stream":true,
+		"stream_options":{
+			"include_usage":true,
+			"include_obfuscation":false,
+			"future_option":9007199254740993
+		}
+	}`
+
+	// Act：解析流式请求。
+	request, err := ParseChatCompletionRequest([]byte(body))
+
+	// Assert：模式正确，正文没有经过 DTO 重建。
+	if err != nil {
+		t.Fatalf("ParseChatCompletionRequest() error = %v", err)
+	}
+	if !request.Streaming() {
+		t.Fatal("Streaming() = false")
+	}
+	for _, expected := range []string{
+		`"stream":true`,
+		`"include_usage":true`,
+		`"include_obfuscation":false`,
+		`9007199254740993`,
+	} {
+		if !strings.Contains(string(request.body), expected) {
+			t.Fatalf("request body lost %s: %s", expected, request.body)
+		}
+	}
+}
+
+// TestParseChatCompletionRequestRejectsInvalidContracts 验证所有本地请求守卫。
 func TestParseChatCompletionRequestRejectsInvalidContracts(t *testing.T) {
 	// tests 描述不允许进入上游的请求及其错误字段。
 	tests := []struct {
@@ -68,10 +104,14 @@ func TestParseChatCompletionRequestRejectsInvalidContracts(t *testing.T) {
 		{name: "invalid model", body: `{"model":1,"messages":[{"role":"user"}]}`, param: "model", code: "invalid_request"},
 		{name: "missing messages", body: `{"model":"m"}`, param: "messages", code: "invalid_request"},
 		{name: "empty messages", body: `{"model":"m","messages":[]}`, param: "messages", code: "invalid_request"},
-		{name: "stream true", body: `{"model":"m","messages":[{"role":"user"}],"stream":true}`, param: "stream", code: "unsupported_value"},
 		{name: "stream null", body: `{"model":"m","messages":[{"role":"user"}],"stream":null}`, param: "stream", code: "invalid_type"},
 		{name: "stream string", body: `{"model":"m","messages":[{"role":"user"}],"stream":"false"}`, param: "stream", code: "invalid_type"},
-		{name: "stream options", body: `{"model":"m","messages":[{"role":"user"}],"stream_options":{}}`, param: "stream_options", code: "unsupported_value"},
+		{name: "non-stream options", body: `{"model":"m","messages":[{"role":"user"}],"stream_options":{}}`, param: "stream_options", code: "unsupported_value"},
+		{name: "null stream options", body: `{"model":"m","messages":[{"role":"user"}],"stream":true,"stream_options":null}`, param: "stream_options", code: "invalid_type"},
+		{name: "array stream options", body: `{"model":"m","messages":[{"role":"user"}],"stream":true,"stream_options":[]}`, param: "stream_options", code: "invalid_type"},
+		{name: "invalid include usage", body: `{"model":"m","messages":[{"role":"user"}],"stream":true,"stream_options":{"include_usage":"true"}}`, param: "stream_options", code: "invalid_type"},
+		{name: "invalid include obfuscation", body: `{"model":"m","messages":[{"role":"user"}],"stream":true,"stream_options":{"include_obfuscation":null}}`, param: "stream_options", code: "invalid_type"},
+		{name: "duplicate stream option", body: `{"model":"m","messages":[{"role":"user"}],"stream":true,"stream_options":{"include_usage":true,"include_usage":false}}`, param: "stream_options", code: "invalid_type"},
 	}
 
 	// 逐项验证解析错误不会包含完整请求正文。

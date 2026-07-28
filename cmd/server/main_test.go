@@ -32,6 +32,32 @@ func TestRunRejectsPersistenceInitializationFailure(t *testing.T) {
 	}
 }
 
+// TestNewHTTPServerPreservesLifecycleTimeouts 验证生产服务器完整应用生命周期配置。
+func TestNewHTTPServerPreservesLifecycleTimeouts(t *testing.T) {
+	// Arrange：构造具有可识别生命周期时限的 HTTP 配置。
+	httpConfig := config.HTTP{
+		Addr:              "127.0.0.1:8080",
+		ReadHeaderTimeout: time.Second,
+		ReadTimeout:       2 * time.Second,
+		WriteTimeout:      3 * time.Second,
+		IdleTimeout:       4 * time.Second,
+	}
+	handler := http.NotFoundHandler()
+
+	// Act：创建生产服务器。
+	server := newHTTPServer(httpConfig, handler)
+
+	// Assert：全部服务器级时限完整保留，并使用传入处理器。
+	if server.Addr != httpConfig.Addr ||
+		server.Handler == nil ||
+		server.ReadHeaderTimeout != httpConfig.ReadHeaderTimeout ||
+		server.ReadTimeout != httpConfig.ReadTimeout ||
+		server.WriteTimeout != httpConfig.WriteTimeout ||
+		server.IdleTimeout != httpConfig.IdleTimeout {
+		t.Fatalf("server = %+v", server)
+	}
+}
+
 // TestShutdownHTTPServerForceClosesAfterTimeout 验证优雅关闭超时后会强制断开连接并回收监听协程。
 func TestShutdownHTTPServerForceClosesAfterTimeout(t *testing.T) {
 	// Arrange：启动一个会一直等待请求上下文取消的本地 HTTP 处理器。

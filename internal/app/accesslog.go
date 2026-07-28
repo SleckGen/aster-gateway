@@ -1,6 +1,7 @@
 package app
 
 import (
+	"errors"
 	"log/slog"
 	"net/http"
 	"time"
@@ -14,6 +15,14 @@ type responseMetrics struct {
 	status int
 	// bytes 是成功写入响应体的累计字节数。
 	bytes int
+	// writeTimeout 限制每次实际响应写入或刷新占用连接的时间。
+	writeTimeout time.Duration
+}
+
+// Unwrap 返回底层 ResponseWriter，供 ResponseController 访问流式连接能力。
+func (w *responseMetrics) Unwrap() http.ResponseWriter {
+	// 不绕过当前包装的 Write 方法，因此状态和字节统计仍然完整。
+	return w.ResponseWriter
 }
 
 // WriteHeader 记录并提交第一次状态码，忽略重复提交。
@@ -22,6 +31,8 @@ func (w *responseMetrics) WriteHeader(status int) {
 	if w.status != 0 {
 		return
 	}
+	// 写入响应头前按当前时刻创建惰性截止时间。
+	_ = w.refreshWriteDeadline()
 	w.status = status
 	w.ResponseWriter.WriteHeader(status)
 }
@@ -32,19 +43,39 @@ func (w *responseMetrics) Write(body []byte) (int, error) {
 	if w.status == 0 {
 		w.WriteHeader(http.StatusOK)
 	}
+	if err := w.refreshWriteDeadline(); err != nil {
+		return 0, err
+	}
 	// written 是底层连接实际接受的字节数。
 	written, err := w.ResponseWriter.Write(body)
 	w.bytes += written
 	return written, err
 }
 
+// refreshWriteDeadline 从本次实际写入开始设置连接写截止时间。
+func (w *responseMetrics) refreshWriteDeadline() error {
+	// 零值用于不支持连接控制的测试写入器和显式关闭写时限的调用。
+	if w.writeTimeout <= 0 {
+		return nil
+	}
+	deadline := time.Now().Add(w.writeTimeout)
+	err := http.NewResponseController(w.ResponseWriter).SetWriteDeadline(deadline)
+	if errors.Is(err, http.ErrNotSupported) {
+		return nil
+	}
+	return err
+}
+
 // accessLog 为每个请求记录方法、路径、状态码、字节数和耗时。
-func accessLog(logger *slog.Logger, next http.Handler) http.Handler {
+func accessLog(logger *slog.Logger, next http.Handler, writeTimeout time.Duration) http.Handler {
 	// 返回闭包以复用日志器和下游路由树。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 1. 在调用业务处理器前记录开始时间并包装响应写入器。
 		started := time.Now()
-		metrics := &responseMetrics{ResponseWriter: w}
+		metrics := &responseMetrics{
+			ResponseWriter: w,
+			writeTimeout:   writeTimeout,
+		}
 		next.ServeHTTP(metrics, r)
 		// 2. 没有写入响应体和状态码的处理器按 200 记录。
 		if metrics.status == 0 {
@@ -58,5 +89,7 @@ func accessLog(logger *slog.Logger, next http.Handler) http.Handler {
 			"bytes", metrics.bytes,
 			"duration_ms", time.Since(started).Milliseconds(),
 		)
+		// 4. 处理器返回前重新设置期限，保护 net/http 随后的缓冲区和 chunked 终止块刷新。
+		_ = metrics.refreshWriteDeadline()
 	})
 }

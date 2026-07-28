@@ -25,6 +25,12 @@ const (
 	maxErrorResponseBytes = 64 << 10
 	// maxDiagnosticTokenBytes 是上游诊断标识允许的最大字节数。
 	maxDiagnosticTokenBytes = 128
+	// defaultChatCompletionStreamIdleTimeout 是简化构造器使用的事件空闲时限。
+	defaultChatCompletionStreamIdleTimeout = time.Minute
+	// defaultChatCompletionStreamMaxDuration 是简化构造器使用的单次流最大时长。
+	defaultChatCompletionStreamMaxDuration = 10 * time.Minute
+	// defaultChatCompletionStreamOpenTimeout 是简化构造器使用的连接建立时限。
+	defaultChatCompletionStreamOpenTimeout = 15 * time.Second
 )
 
 // errResponseTooLarge 表示上游响应正文超过当前操作允许的硬上限。
@@ -32,7 +38,7 @@ var errResponseTooLarge = errors.New("upstream response exceeds limit")
 
 // HTTPDoer 抽象发送单个 HTTP 请求所需的最小能力。
 type HTTPDoer interface {
-	// Do 发送请求并返回响应。
+	// Do 发送请求并返回响应；实现必须遵守请求 Context，并在取消后解除阻塞。
 	Do(*http.Request) (*http.Response, error)
 }
 
@@ -40,8 +46,32 @@ type HTTPDoer interface {
 type Client struct {
 	// httpClient 是带超时和重定向策略的请求执行器。
 	httpClient HTTPDoer
+	// streamHTTPClient 是不使用短请求总超时的流式请求执行器。
+	streamHTTPClient HTTPDoer
 	// userAgent 标识当前网关版本但不包含渠道或凭据信息。
 	userAgent string
+	// streamOpenTimeout 限制连接、请求写入和响应头返回的完整打开阶段。
+	streamOpenTimeout time.Duration
+	// streamIdleTimeout 限制等待下一个完整 SSE 事件的最长时间。
+	streamIdleTimeout time.Duration
+	// streamMaxDuration 限制单次流式请求的完整生命周期。
+	streamMaxDuration time.Duration
+}
+
+// ClientOptions 描述 OpenAI 适配器的普通请求和流式请求边界。
+type ClientOptions struct {
+	// HTTPClient 执行模型发现和非流式请求。
+	HTTPClient HTTPDoer
+	// StreamHTTPClient 执行不受短请求总时限约束的流式请求。
+	StreamHTTPClient HTTPDoer
+	// UserAgent 标识当前网关版本。
+	UserAgent string
+	// StreamOpenTimeout 限制流式请求获得响应头前的完整打开阶段。
+	StreamOpenTimeout time.Duration
+	// StreamIdleTimeout 限制两个完整 SSE 事件之间的等待时间。
+	StreamIdleTimeout time.Duration
+	// StreamMaxDuration 限制单次 SSE 流的最大存活时间。
+	StreamMaxDuration time.Duration
 }
 
 // modelsEnvelope 是官方模型列表的顶层响应结构。
@@ -67,24 +97,79 @@ type upstreamErrorEnvelope struct {
 func NewHTTPClient(timeout time.Duration) *http.Client {
 	// ErrUseLastResponse 保留首个重定向响应但绝不向目标地址转发 Authorization。
 	return &http.Client{
-		Timeout: timeout,
-		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
-			return http.ErrUseLastResponse
-		},
+		Timeout:       timeout,
+		CheckRedirect: rejectRedirect,
 	}
 }
 
-// NewClient 校验请求执行器和 User-Agent 后创建 OpenAI 适配器。
+// NewStreamingHTTPClient 创建保护连接与响应头阶段且拒绝重定向的流式上游客户端。
+func NewStreamingHTTPClient(stageTimeout time.Duration) *http.Client {
+	// 1. 克隆标准 Transport，保留代理、连接池、TLS 和 HTTP/2 的安全默认行为。
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// 2. 同步限制新连接和 TLS 握手，并单独限制请求写完后的响应头等待。
+	transport.DialContext = (&net.Dialer{
+		Timeout:   stageTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = stageTimeout
+	transport.ResponseHeaderTimeout = stageTimeout
+	return &http.Client{
+		Transport:     transport,
+		CheckRedirect: rejectRedirect,
+	}
+}
+
+// NewClient 使用同一执行器和安全流式默认值创建 OpenAI 适配器。
 func NewClient(httpClient HTTPDoer, userAgent string) (*Client, error) {
-	// 依赖必须在服务启动阶段完整注入。
-	if httpClient == nil {
+	// 简化构造器保留既有调用方式，生产启动流程使用完整选项构造器。
+	return NewClientWithOptions(ClientOptions{
+		HTTPClient:        httpClient,
+		StreamHTTPClient:  httpClient,
+		UserAgent:         userAgent,
+		StreamOpenTimeout: defaultChatCompletionStreamOpenTimeout,
+		StreamIdleTimeout: defaultChatCompletionStreamIdleTimeout,
+		StreamMaxDuration: defaultChatCompletionStreamMaxDuration,
+	})
+}
+
+// NewClientWithOptions 校验普通和流式依赖后创建 OpenAI 适配器。
+func NewClientWithOptions(options ClientOptions) (*Client, error) {
+	// 1. 两类请求执行器必须在服务启动阶段完整注入。
+	if options.HTTPClient == nil {
 		return nil, errors.New("OpenAI HTTP client must not be nil")
 	}
-	userAgent = strings.TrimSpace(userAgent)
+	if options.StreamHTTPClient == nil {
+		return nil, errors.New("OpenAI streaming HTTP client must not be nil")
+	}
+	// 2. User-Agent 必须是可安全写入 HTTP 头的非空 ASCII 文本。
+	userAgent := strings.TrimSpace(options.UserAgent)
 	if userAgent == "" || !validHeaderValue(userAgent) {
 		return nil, errors.New("OpenAI User-Agent must be a printable ASCII value")
 	}
-	return &Client{httpClient: httpClient, userAgent: userAgent}, nil
+	// 3. 流式打开、空闲和总时限必须为正，且总时限不能早于单次空闲时限。
+	if options.StreamOpenTimeout <= 0 {
+		return nil, errors.New("OpenAI stream open timeout must be positive")
+	}
+	if options.StreamIdleTimeout <= 0 {
+		return nil, errors.New("OpenAI stream idle timeout must be positive")
+	}
+	if options.StreamMaxDuration < options.StreamIdleTimeout {
+		return nil, errors.New("OpenAI stream maximum duration must not be shorter than idle timeout")
+	}
+	return &Client{
+		httpClient:        options.HTTPClient,
+		streamHTTPClient:  options.StreamHTTPClient,
+		userAgent:         userAgent,
+		streamOpenTimeout: options.StreamOpenTimeout,
+		streamIdleTimeout: options.StreamIdleTimeout,
+		streamMaxDuration: options.StreamMaxDuration,
+	}, nil
+}
+
+// rejectRedirect 阻止携带内部凭据的请求跟随任意上游重定向。
+func rejectRedirect(_ *http.Request, _ []*http.Request) error {
+	// 保留首个重定向响应供安全分类，同时不向目标地址发送 Authorization。
+	return http.ErrUseLastResponse
 }
 
 // ListModels 使用渠道 API Key 读取并规范化当前可访问模型。

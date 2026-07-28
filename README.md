@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现和非流式 Chat Completions 转发。智能路由、流式响应和额度管理将在后续能力设计完成后逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现，以及非流式与 SSE 流式 Chat Completions 转发。智能路由和额度管理将在后续能力设计完成后逐步实现。
 
 ## 项目结构
 
@@ -22,7 +22,7 @@ frontend/         React 和 TypeScript 前端应用
 .github/          持续集成配置
 ```
 
-每天的内部设计文档保存在 Git 仓库之外，不会提交到项目历史中。
+各迭代的内部设计文档保存在 Git 仓库之外，不会提交到项目历史中。
 
 ## 环境要求
 
@@ -53,7 +53,7 @@ curl http://127.0.0.1:8080/readyz
 | `HTTP_ADDR` | `127.0.0.1:8080` | HTTP 服务监听地址 |
 | `HTTP_READ_HEADER_TIMEOUT` | `5s` | 请求头读取超时 |
 | `HTTP_READ_TIMEOUT` | `30s` | 请求读取超时 |
-| `HTTP_WRITE_TIMEOUT` | `30s` | 响应写入超时 |
+| `HTTP_WRITE_TIMEOUT` | `30s` | 每次实际响应写入的超时；SSE 事件刷新后立即清除，事件间空闲不计入 |
 | `HTTP_IDLE_TIMEOUT` | `90s` | 空闲连接超时 |
 | `HTTP_SHUTDOWN_TIMEOUT` | `10s` | 优雅关闭超时 |
 | `LOG_LEVEL` | `info` | 最低日志级别 |
@@ -68,7 +68,9 @@ curl http://127.0.0.1:8080/readyz
 | `AUTH_BOOTSTRAP_ADMIN_EMAIL` | 空 | 首位管理员邮箱，必须与密码同时配置 |
 | `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | 空 | 首位管理员密码，长度 12 到 72 字节 |
 | `PROVIDER_CREDENTIAL_KEY` | 开发环境专用值 | 标准 Base64 编码的 32 字节上游凭据主密钥，生产环境必须显式配置 |
-| `PROVIDER_REQUEST_TIMEOUT` | `15s` | 单次模型发现或非流式生成请求的总超时，允许 1 秒到 2 分钟 |
+| `PROVIDER_REQUEST_TIMEOUT` | `15s` | 模型发现和非流式请求的总超时，也是流式连接、请求上传与响应头返回的完整打开时限；允许 1 秒到 2 分钟 |
+| `PROVIDER_STREAM_IDLE_TIMEOUT` | `60s` | 两个完整 SSE 事件之间的最大等待时间，允许 1 秒到 5 分钟 |
+| `PROVIDER_STREAM_MAX_DURATION` | `10m` | 单次 SSE 流的最大时长，允许 1 秒到 30 分钟且不得短于空闲超时 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
 
@@ -129,7 +131,7 @@ docker run --rm -p 8080:8080 \
 
 | 方法 | 路径 | 权限 | 作用 |
 | --- | --- | --- | --- |
-| `POST` | `/v1/chat/completions` | 下游 API Token | 转发非流式 OpenAI Chat Completions 请求 |
+| `POST` | `/v1/chat/completions` | 下游 API Token | 转发非流式或 SSE 流式 OpenAI Chat Completions 请求 |
 
 调用方使用创建时一次性返回的 `ag_...` 令牌作为 Bearer API Key。为了在路由策略尚未启用时保持结果确定，数据库中必须恰好存在一个状态为 `active` 的 `openai` 渠道；没有启用渠道或同时启用了多个渠道都会返回 `503 provider_unavailable`，服务不会静默选择任意渠道。
 
@@ -148,14 +150,40 @@ curl http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
+流式请求使用相同接口，并通过 `stream_options.include_usage` 请求终止标记前的完整用量块：
+
+```bash
+curl -N http://127.0.0.1:8080/v1/chat/completions \
+  -H "Authorization: Bearer <ag-api-token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4.1-mini",
+    "messages": [
+      {
+        "role": "user",
+        "content": "请逐步说明 SSE 的作用"
+      }
+    ],
+    "stream": true,
+    "stream_options": {
+      "include_usage": true
+    }
+  }'
+```
+
 当前转发契约：
 
-- `stream` 可以省略或设为 `false`；`stream: true` 会在访问上游前返回 `400`。
+- `stream` 省略或设为 `false` 时返回完整 JSON；设为 `true` 时返回 `text/event-stream`。
+- SSE 只按完整事件写入并立即刷新；普通块、工具调用增量、最终用量块和 `data: [DONE]` 保持原始协议语义。
+- `stream_options` 只允许用于流式请求；`include_usage` 和 `include_obfuscation` 若出现必须为布尔值，未知扩展字段保持透明。
 - 单个请求体上限为 16 MiB，适用于文本、工具定义和限额内的内联多模态内容。
 - `tools`、`tool_choice`、多模态 `content`、结构化输出和其他官方扩展字段会以原始 JSON 语义转发。
 - 网关不执行工具、不下载媒体，也不把请求正文写入日志。
-- 成功响应经过 16 MiB 大小限制和最低 `chat.completion` 契约校验后完整返回，未知字段不会因固定 DTO 被删除。
-- 每个请求最多调用上游一次；当前不会自动重试，避免重复生成和重复计费。
+- 非流式成功响应经过 16 MiB 大小限制和最低 `chat.completion` 契约校验后完整返回，未知字段不会因固定 DTO 被删除。
+- 单个 SSE 事件上限为 2 MiB；整段流不会完整缓冲、写入磁盘或记录到日志。
+- 客户端断开会取消对应上游请求。流式响应分别限制完整打开阶段、事件空闲时间、整段最大时长和每个下游事件写入时间。
+- 首事件提交前的上游错误仍返回 OpenAI 形状 JSON；提交 200 后的超时或异常只结束 SSE，不会把 JSON 错误混入事件流。
+- 每个请求最多调用上游一次；非流式和流式请求都不会自动重试，避免重复生成和重复计费。
 - 成功与错误响应都设置 `Cache-Control: no-store`。
 
 常见错误：
@@ -163,7 +191,7 @@ curl http://127.0.0.1:8080/v1/chat/completions \
 | HTTP | code | 说明 |
 | ---: | --- | --- |
 | `401` | `invalid_api_key` | 下游 API Token 缺失、无效、过期或已撤销 |
-| `400` | `invalid_request` / `unsupported_value` | 请求字段不合法或要求流式响应 |
+| `400` | `invalid_request` / `invalid_type` / `unsupported_value` | 请求字段不合法或流式选项与请求模式不匹配 |
 | `413` | `request_too_large` | 请求正文超过 16 MiB |
 | `503` | `provider_unavailable` | 没有唯一启用的 OpenAI 渠道 |
 | `400` | `provider_rejected_request` | 上游拒绝模型或调用参数 |
@@ -218,10 +246,12 @@ make check
 - 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
 - OpenAI 官方 API Key 鉴权和实时模型发现。
 - 上游超时、限流、认证、不可用及异常响应的稳定错误映射。
-- 使用下游 API Token 的非流式 Chat Completions 公共接口。
+- 使用下游 API Token 的非流式与 SSE 流式 Chat Completions 公共接口。
 - 工具调用、多模态内容、结构化输出和未来 JSON 字段透明转发。
 - 唯一启用渠道的确定性选择和上下游 Bearer 凭据隔离。
-- 请求与成功响应大小限制、非流式守卫和 OpenAI 形状错误响应。
+- 请求、非流式响应与 SSE 单事件大小限制，以及 OpenAI 形状错误响应。
+- SSE 完整事件校验、逐事件刷新、`[DONE]` 终止和最终用量块。
+- 客户端断开取消、流空闲超时、最大时长和逐事件写截止时间。
 - React/TypeScript 运维界面基础。
 - Go 单元测试和静态检查。
 - 前端类型检查与生产构建。
@@ -230,14 +260,14 @@ make check
 
 ## 安全边界
 
-当前能力允许管理员保存明确授权的模型服务商 API 凭据，并通过下游 API Token 发起非流式 Chat Completions 请求；不包含消费者账号转换或账号池。下游 API Token 只授权应用调用网关，不代表任何上游模型账户。上游凭据只在请求生命周期内解密，并替换下游 Authorization 后发送。主密钥轮换、完整 SSRF 防护、调用审计、流式响应和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
+当前能力允许管理员保存明确授权的模型服务商 API 凭据，并通过下游 API Token 发起非流式或 SSE 流式 Chat Completions 请求；不包含消费者账号转换或账号池。下游 API Token 只授权应用调用网关，不代表任何上游模型账户。上游凭据只在请求生命周期内解密，并替换下游 Authorization 后发送。主密钥轮换、完整 SSRF 防护、调用审计和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
 
 ## 开发方式
 
-项目按照 21 天里程碑推进。每天遵循以下流程：
+项目按照能力里程碑推进。每个迭代遵循以下流程：
 
-1. 在仓库外完成当日设计文档。
+1. 在仓库外完成本次设计文档。
 2. 明确接口、数据结构、安全风险和验收条件。
-3. 实现当天范围内的前后端代码。
+3. 实现当前范围内的前后端代码。
 4. 通过测试、静态检查和生产构建。
-5. 创建范围清晰的当日 Git 提交。
+5. 创建范围清晰的 Git 提交。

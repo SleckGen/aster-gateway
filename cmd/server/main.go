@@ -123,32 +123,33 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize provider channel service: %w", err)
 	}
-	// 8. 创建拒绝重定向且受总超时约束的 OpenAI 官方客户端。
-	openAIClient, err := openaiupstream.NewClient(
-		openaiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
-		"aster-gateway/"+cfg.App.Version,
-	)
+	// 8. 为短请求和长流分别创建拒绝重定向的 OpenAI 官方客户端。
+	openAIClient, err := openaiupstream.NewClientWithOptions(openaiupstream.ClientOptions{
+		HTTPClient: openaiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+		StreamHTTPClient: openaiupstream.NewStreamingHTTPClient(
+			cfg.Upstream.RequestTimeout,
+		),
+		UserAgent:         "aster-gateway/" + cfg.App.Version,
+		StreamOpenTimeout: cfg.Upstream.RequestTimeout,
+		StreamIdleTimeout: cfg.Upstream.StreamIdleTimeout,
+		StreamMaxDuration: cfg.Upstream.StreamMaxDuration,
+	})
 	if err != nil {
 		return fmt.Errorf("initialize OpenAI upstream client: %w", err)
 	}
 
-	// 9. 组装 HTTP 服务器、路由依赖和生命周期超时。
-	server := &http.Server{
-		Addr: cfg.HTTP.Addr,
-		Handler: app.NewHandler(app.Dependencies{
-			Info:             app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
-			Logger:           logger,
-			Readiness:        store,
-			Identity:         identityService,
-			APITokens:        apiTokenService,
-			ProviderChannels: providerChannelService,
-			OpenAI:           openAIClient,
-		}),
-		ReadHeaderTimeout: cfg.HTTP.ReadHeaderTimeout,
-		ReadTimeout:       cfg.HTTP.ReadTimeout,
-		WriteTimeout:      cfg.HTTP.WriteTimeout,
-		IdleTimeout:       cfg.HTTP.IdleTimeout,
-	}
+	// 9. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
+	handler := app.NewHandler(app.Dependencies{
+		Info:             app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
+		Logger:           logger,
+		Readiness:        store,
+		Identity:         identityService,
+		APITokens:        apiTokenService,
+		ProviderChannels: providerChannelService,
+		OpenAI:           openAIClient,
+		WriteTimeout:     cfg.HTTP.WriteTimeout,
+	})
+	server := newHTTPServer(cfg.HTTP, handler)
 
 	// serveErr 缓冲监听协程的唯一终止结果，避免关闭流程阻塞协程。
 	serveErr := make(chan error, 1)
@@ -174,6 +175,20 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		return err
 	}
 	return nil
+}
+
+// newHTTPServer 创建具有读取、写入和连接生命周期边界的生产 HTTP 服务器。
+func newHTTPServer(httpConfig config.HTTP, handler http.Handler) *http.Server {
+	// 聊天路由会在进入处理器时清除绝对写时限，再为每次实际写入单独设置期限。
+	server := &http.Server{
+		Addr:              httpConfig.Addr,
+		Handler:           handler,
+		ReadHeaderTimeout: httpConfig.ReadHeaderTimeout,
+		ReadTimeout:       httpConfig.ReadTimeout,
+		WriteTimeout:      httpConfig.WriteTimeout,
+		IdleTimeout:       httpConfig.IdleTimeout,
+	}
+	return server
 }
 
 // shutdownHTTPServer 在给定时限内优雅停止 HTTP 服务，超时后强制关闭并回收监听协程。

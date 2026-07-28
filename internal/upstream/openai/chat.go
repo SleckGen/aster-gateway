@@ -14,7 +14,7 @@ import (
 
 // Chat Completions 正文边界限制单次请求和成功响应的内存占用。
 const (
-	// MaxChatCompletionRequestBytes 是下游非流式聊天请求允许的最大字节数。
+	// MaxChatCompletionRequestBytes 是下游聊天请求允许的最大字节数。
 	MaxChatCompletionRequestBytes int64 = 16 << 20
 	// maxChatCompletionResponseBytes 是上游非流式聊天成功响应允许的最大字节数。
 	maxChatCompletionResponseBytes int64 = 16 << 20
@@ -24,6 +24,8 @@ const (
 type ChatCompletionRequest struct {
 	// body 保留所有官方和未来扩展字段，且只能由解析函数构造。
 	body json.RawMessage
+	// stream 表示上游应返回 Server-Sent Events。
+	stream bool
 }
 
 // ChatCompletionValidationError 描述可以安全公开的请求字段错误。
@@ -54,7 +56,13 @@ func (e *duplicateJSONFieldError) Error() string {
 	return "duplicate JSON field"
 }
 
-// ParseChatCompletionRequest 校验非流式 Chat Completions 的最低请求契约。
+// Streaming 返回请求是否明确要求 SSE 流式响应。
+func (r ChatCompletionRequest) Streaming() bool {
+	// stream 只能由完成类型校验的解析函数设置。
+	return r.stream
+}
+
+// ParseChatCompletionRequest 校验 Chat Completions 的最低请求契约。
 func ParseChatCompletionRequest(body []byte) (ChatCompletionRequest, error) {
 	// 1. 解析单个顶层对象并拒绝重复字段和尾随 JSON。
 	fields, err := decodeJSONObjectFields(body)
@@ -106,7 +114,8 @@ func ParseChatCompletionRequest(body []byte) (ChatCompletionRequest, error) {
 		)
 	}
 
-	// 4. 非流式阶段只接受缺省或严格 false 的 stream。
+	// 4. stream 可以省略或使用严格布尔值，并决定后续响应模式。
+	streaming := false
 	if rawStream, exists := fields["stream"]; exists {
 		var stream *bool
 		if err := json.Unmarshal(rawStream, &stream); err != nil || stream == nil {
@@ -116,26 +125,25 @@ func ParseChatCompletionRequest(body []byte) (ChatCompletionRequest, error) {
 				"invalid_type",
 			)
 		}
-		if *stream {
+		streaming = *stream
+	}
+	// stream_options 只允许用于流式请求，已知选项必须保持官方布尔类型。
+	if rawStreamOptions, exists := fields["stream_options"]; exists {
+		if !streaming {
 			return ChatCompletionRequest{}, newChatValidationError(
-				"streaming is not supported",
-				"stream",
+				"stream_options is only supported for streaming requests",
+				"stream_options",
 				"unsupported_value",
 			)
 		}
-	}
-	// stream_options 只对流式请求有意义，因此本阶段明确拒绝。
-	if _, exists := fields["stream_options"]; exists {
-		return ChatCompletionRequest{}, newChatValidationError(
-			"stream_options is not supported for non-streaming requests",
-			"stream_options",
-			"unsupported_value",
-		)
+		if err := validateChatCompletionStreamOptions(rawStreamOptions); err != nil {
+			return ChatCompletionRequest{}, err
+		}
 	}
 
 	// 5. 复用当前请求拥有的受限正文，完整保留未知字段和数字精度。
 	normalizedBody := json.RawMessage(bytes.TrimSpace(body))
-	return ChatCompletionRequest{body: normalizedBody}, nil
+	return ChatCompletionRequest{body: normalizedBody, stream: streaming}, nil
 }
 
 // CreateChatCompletion 使用渠道 API Key 执行一次非流式聊天生成请求。
@@ -144,8 +152,10 @@ func (c *Client) CreateChatCompletion(
 	channel provider.ResolvedChannel,
 	requestBody ChatCompletionRequest,
 ) (json.RawMessage, error) {
-	// 1. 只接受 OpenAI 渠道、非空凭据和由解析器构造的请求。
-	if channel.Channel.Provider != provider.KindOpenAI || len(requestBody.body) == 0 {
+	// 1. 只接受 OpenAI 渠道、非空凭据和由解析器构造的非流式请求。
+	if channel.Channel.Provider != provider.KindOpenAI ||
+		len(requestBody.body) == 0 ||
+		requestBody.Streaming() {
 		return nil, &Error{Kind: ErrInvalidResponse}
 	}
 	if channel.Credential == "" {
@@ -197,6 +207,35 @@ func (c *Client) CreateChatCompletion(
 
 	// 6. 返回当前调用拥有的原始 JSON，以保留扩展字段并避免大正文重复复制。
 	return json.RawMessage(body), nil
+}
+
+// validateChatCompletionStreamOptions 校验流式选项对象和已知布尔字段。
+func validateChatCompletionStreamOptions(rawOptions json.RawMessage) error {
+	// 1. 使用严格对象解析拒绝 null、数组、尾随内容和重复字段。
+	options, err := decodeJSONObjectFields(rawOptions)
+	if err != nil {
+		return newChatValidationError(
+			"stream_options must be an object",
+			"stream_options",
+			"invalid_type",
+		)
+	}
+	// 2. 官方已知选项必须是非 null 布尔值；未知字段保持透明。
+	for _, optionName := range []string{"include_usage", "include_obfuscation"} {
+		rawValue, exists := options[optionName]
+		if !exists {
+			continue
+		}
+		var value *bool
+		if err := json.Unmarshal(rawValue, &value); err != nil || value == nil {
+			return newChatValidationError(
+				"stream_options fields must be boolean",
+				"stream_options",
+				"invalid_type",
+			)
+		}
+	}
+	return nil
 }
 
 // validateChatCompletionResponse 校验非流式成功响应的最低官方结构。

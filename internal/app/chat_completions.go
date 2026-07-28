@@ -1,11 +1,13 @@
 package app
 
 import (
+	"context"
 	"errors"
 	"io"
 	"log/slog"
 	"mime"
 	"net/http"
+	"time"
 
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/httpx"
@@ -31,13 +33,14 @@ type chatCompletionErrorBody struct {
 	Code string `json:"code"`
 }
 
-// registerChatCompletionRoutes 注册非流式 Chat Completions 公共接口。
+// registerChatCompletionRoutes 注册非流式和 SSE 流式 Chat Completions 公共接口。
 func registerChatCompletionRoutes(
 	mux *http.ServeMux,
 	logger *slog.Logger,
 	tokenService *apitoken.Service,
 	channelService *provider.Service,
 	openAIClient *openaiupstream.Client,
+	streamWriteTimeout time.Duration,
 ) {
 	// 单一路由自行处理方法错误，以保持公共模型接口的 OpenAI 错误形状。
 	mux.HandleFunc("/v1/chat/completions", func(w http.ResponseWriter, r *http.Request) {
@@ -165,16 +168,169 @@ func registerChatCompletionRoutes(
 			return
 		}
 
-		// 7. 上游客户端替换 Authorization 并只执行一次非流式请求。
+		// 7. 流式请求进入逐事件转发分支，并在该分支内管理完整连接生命周期。
+		if chatRequest.Streaming() {
+			relayChatCompletionStream(
+				w,
+				r,
+				logger,
+				openAIClient,
+				channel,
+				chatRequest,
+				streamWriteTimeout,
+			)
+			return
+		}
+
+		// 8. 非流式客户端替换 Authorization 并只执行一次完整请求。
 		response, err := openAIClient.CreateChatCompletion(r.Context(), channel, chatRequest)
 		if err != nil {
 			writeChatCompletionUpstreamError(w, logger, err)
 			return
 		}
 
-		// 8. 响应已经完整缓冲和校验，可以安全提交 200。
+		// 9. 非流式响应已经完整缓冲和校验，可以安全提交 200。
 		httpx.WriteRawJSON(w, http.StatusOK, response)
 	})
+}
+
+// relayChatCompletionStream 预读首事件后逐事件刷新到下游客户端。
+func relayChatCompletionStream(
+	w http.ResponseWriter,
+	r *http.Request,
+	logger *slog.Logger,
+	openAIClient *openaiupstream.Client,
+	channel provider.ResolvedChannel,
+	chatRequest openaiupstream.ChatCompletionRequest,
+	streamWriteTimeout time.Duration,
+) {
+	// 1. 打开上游流；响应头、状态或媒体类型错误仍可返回标准 JSON。
+	stream, err := openAIClient.CreateChatCompletionStream(r.Context(), channel, chatRequest)
+	if err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
+		writeChatCompletionUpstreamError(w, logger, err)
+		return
+	}
+	defer stream.Close()
+
+	// 2. 在提交下游 200 前预读并校验首个完整事件。
+	event, err := stream.Next()
+	if err != nil {
+		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+			return
+		}
+		writeChatCompletionUpstreamError(w, logger, err)
+		return
+	}
+
+	// 3. 只设置固定安全响应头，不复制任何上游响应头或 hop-by-hop 字段。
+	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
+	w.Header().Set("X-Accel-Buffering", "no")
+	controller := http.NewResponseController(w)
+
+	// 4. 首个事件写入并刷新后 HTTP 状态即固定为 200。
+	if err := writeChatCompletionStreamEvent(
+		r.Context(),
+		w,
+		controller,
+		event,
+		streamWriteTimeout,
+	); err != nil {
+		logChatCompletionStreamTermination(logger, r, err)
+		return
+	}
+	if event.Done {
+		return
+	}
+
+	// 5. 后续事件只能继续 SSE 或结束连接，绝不在已提交响应中写入 JSON 错误。
+	for {
+		event, err = stream.Next()
+		if err != nil {
+			logChatCompletionStreamTermination(logger, r, err)
+			return
+		}
+		if err := writeChatCompletionStreamEvent(
+			r.Context(),
+			w,
+			controller,
+			event,
+			streamWriteTimeout,
+		); err != nil {
+			logChatCompletionStreamTermination(logger, r, err)
+			return
+		}
+		if event.Done {
+			return
+		}
+	}
+}
+
+// writeChatCompletionStreamEvent 写入一个完整事件并立即刷新连接。
+func writeChatCompletionStreamEvent(
+	ctx context.Context,
+	w http.ResponseWriter,
+	controller *http.ResponseController,
+	event openaiupstream.ChatCompletionStreamEvent,
+	writeTimeout time.Duration,
+) error {
+	// 1. 写入前重新确认下游连接仍然有效。
+	if err := ctx.Err(); err != nil {
+		return err
+	}
+	// 2. 每个事件单独设置写截止时间，避免慢客户端无限占用连接。
+	deadlineManaged := false
+	if writeTimeout > 0 {
+		writeDeadline := time.Now().Add(writeTimeout)
+		err := controller.SetWriteDeadline(writeDeadline)
+		if err == nil {
+			deadlineManaged = true
+		} else if !errors.Is(err, http.ErrNotSupported) {
+			return err
+		}
+	}
+	// 事件刷新完成后立即清除绝对时限，使下一段合法空闲时间不会继承本次写入期限。
+	if deadlineManaged {
+		defer func() {
+			_ = controller.SetWriteDeadline(time.Time{})
+		}()
+	}
+	// 3. 只写已经完成校验的完整事件，并识别异常短写。
+	written, err := w.Write(event.Bytes)
+	if err != nil {
+		return err
+	}
+	if written != len(event.Bytes) {
+		return io.ErrShortWrite
+	}
+	// 4. Flush 与前面的正文写入共享同一时限，保证完整事件及时到达客户端。
+	return controller.Flush()
+}
+
+// logChatCompletionStreamTermination 记录不包含请求或事件内容的固定流结束分类。
+func logChatCompletionStreamTermination(
+	logger *slog.Logger,
+	r *http.Request,
+	err error,
+) {
+	// 客户端主动取消或写连接关闭属于正常生命周期，只保留 debug 诊断。
+	if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
+		logger.Debug("chat completion stream client disconnected")
+		return
+	}
+	// 上游错误只记录稳定分类，不写入底层错误文本或 SSE 内容。
+	switch {
+	case errors.Is(err, openaiupstream.ErrTimeout):
+		logger.Warn("OpenAI chat completion stream timed out")
+	case errors.Is(err, openaiupstream.ErrInvalidResponse):
+		logger.Warn("OpenAI chat completion stream returned invalid response")
+	case errors.Is(err, openaiupstream.ErrUnavailable):
+		logger.Warn("OpenAI chat completion stream became unavailable")
+	default:
+		logger.Debug("chat completion stream client connection closed")
+	}
 }
 
 // writeChatCompletionAuthenticationError 写入统一的下游 API Token 认证失败。
@@ -335,12 +491,15 @@ func writeChatCompletionError(
 	})
 }
 
-// limitChatCompletionBody 在访问日志包装前限制公共聊天请求正文。
-func limitChatCompletionBody(next http.Handler) http.Handler {
-	// 返回闭包以便 MaxBytesReader 看到原始 net/http ResponseWriter。
+// prepareChatCompletionRequest 清除聊天路由的请求级写时限并限制请求正文。
+func prepareChatCompletionRequest(next http.Handler) http.Handler {
+	// 返回闭包以便连接控制器和 MaxBytesReader 看到原始 net/http ResponseWriter。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 只限制精确公共路径；其他管理接口继续使用各自的严格解码边界。
+		// 只处理精确公共路径；其他管理接口继续使用服务器级时限和各自解码边界。
 		if r.URL.Path == "/v1/chat/completions" && r.Body != nil {
+			// 1. 在服务器绝对 WriteTimeout 到期前立即清除，后续只限制每次实际写入。
+			_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
+			// 2. 无论流式或非流式，请求正文都使用相同的 16 MiB 硬上限。
 			r.Body = http.MaxBytesReader(
 				w,
 				r.Body,

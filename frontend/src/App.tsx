@@ -18,7 +18,11 @@ const milestones = [
     detail: 'Encrypted channels, live discovery, and non-streaming chat completions',
     state: 'active',
   },
-  { label: 'Policy engine', detail: 'Routing, quota, and traffic controls', state: 'queued' },
+  {
+    label: 'Stream transport',
+    detail: 'SSE framing, cancellation, bounded lifetimes, and immediate flushing',
+    state: 'active',
+  },
 ]
 
 export function App() {
@@ -52,7 +56,7 @@ export function App() {
           <span className="brand-mark">AG</span>
           <span>Aster Gateway</span>
         </a>
-        <span className="capability-chip">NON-STREAMING CHAT RELAY · READY</span>
+        <span className="capability-chip">CHAT COMPLETIONS · STREAMING READY</span>
       </nav>
 
       <section className="hero" id="top">
@@ -77,7 +81,7 @@ export function App() {
 
       <section className="milestones" aria-labelledby="milestone-title">
         <div className="section-heading">
-          <span>BUILD SEQUENCE</span>
+          <span>CAPABILITY MAP</span>
           <h2 id="milestone-title">A foundation designed to grow without shortcuts.</h2>
         </div>
         <div className="milestone-grid">

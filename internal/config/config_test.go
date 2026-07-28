@@ -29,7 +29,9 @@ func TestLoadDefaults(t *testing.T) {
 	if len(cfg.Security.ProviderCredentialKey) != 32 {
 		t.Fatalf("unexpected provider credential key length: %d", len(cfg.Security.ProviderCredentialKey))
 	}
-	if cfg.Upstream.RequestTimeout != 15*time.Second {
+	if cfg.Upstream.RequestTimeout != 15*time.Second ||
+		cfg.Upstream.StreamIdleTimeout != time.Minute ||
+		cfg.Upstream.StreamMaxDuration != 10*time.Minute {
 		t.Fatalf("unexpected upstream config: %+v", cfg.Upstream)
 	}
 }
@@ -38,16 +40,18 @@ func TestLoadDefaults(t *testing.T) {
 func TestLoadOverrides(t *testing.T) {
 	// Arrange：构造生产环境所需的合法覆盖集合。
 	values := map[string]string{
-		"APP_ENV":                  "production",
-		"AUTH_JWT_SECRET":          "production-secret-with-at-least-32-bytes",
-		"PROVIDER_CREDENTIAL_KEY":  "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
-		"PROVIDER_REQUEST_TIMEOUT": "45s",
-		"HTTP_ADDR":                "0.0.0.0:9000",
-		"HTTP_SHUTDOWN_TIMEOUT":    "15s",
-		"LOG_LEVEL":                "debug",
-		"DATABASE_DSN":             "file:data/gateway.db",
-		"DATABASE_MAX_OPEN_CONNS":  "4",
-		"DATABASE_MAX_IDLE_CONNS":  "2",
+		"APP_ENV":                      "production",
+		"AUTH_JWT_SECRET":              "production-secret-with-at-least-32-bytes",
+		"PROVIDER_CREDENTIAL_KEY":      "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
+		"PROVIDER_REQUEST_TIMEOUT":     "45s",
+		"PROVIDER_STREAM_IDLE_TIMEOUT": "90s",
+		"PROVIDER_STREAM_MAX_DURATION": "15m",
+		"HTTP_ADDR":                    "0.0.0.0:9000",
+		"HTTP_SHUTDOWN_TIMEOUT":        "15s",
+		"LOG_LEVEL":                    "debug",
+		"DATABASE_DSN":                 "file:data/gateway.db",
+		"DATABASE_MAX_OPEN_CONNS":      "4",
+		"DATABASE_MAX_IDLE_CONNS":      "2",
 	}
 	// Act：通过可注入查询函数加载覆盖值。
 	cfg, err := Load(func(key string) (string, bool) {
@@ -67,7 +71,9 @@ func TestLoadOverrides(t *testing.T) {
 	if string(cfg.Security.ProviderCredentialKey) != "abcdefghijklmnopqrstuvwxyz012345" {
 		t.Fatal("provider credential key was not decoded")
 	}
-	if cfg.Upstream.RequestTimeout != 45*time.Second {
+	if cfg.Upstream.RequestTimeout != 45*time.Second ||
+		cfg.Upstream.StreamIdleTimeout != 90*time.Second ||
+		cfg.Upstream.StreamMaxDuration != 15*time.Minute {
 		t.Fatalf("upstream override not applied: %+v", cfg.Upstream)
 	}
 }
@@ -165,6 +171,66 @@ func TestLoadValidatesProviderRequestTimeout(t *testing.T) {
 		if err == nil || !strings.Contains(err.Error(), "PROVIDER_REQUEST_TIMEOUT") {
 			t.Fatalf("Load(%q) error = %v", value, err)
 		}
+	}
+}
+
+// TestLoadValidatesProviderStreamTimeouts 验证流式空闲和最大时长边界。
+func TestLoadValidatesProviderStreamTimeouts(t *testing.T) {
+	// tests 描述配置键、错误值和必须出现的公开定位字段。
+	tests := []struct {
+		// name 是子测试名称。
+		name string
+		// values 是本次加载使用的环境覆盖。
+		values map[string]string
+		// expected 是期望错误包含的配置键。
+		expected string
+	}{
+		{
+			name:     "idle parse",
+			values:   map[string]string{"PROVIDER_STREAM_IDLE_TIMEOUT": "later"},
+			expected: "PROVIDER_STREAM_IDLE_TIMEOUT",
+		},
+		{
+			name:     "idle too short",
+			values:   map[string]string{"PROVIDER_STREAM_IDLE_TIMEOUT": "500ms"},
+			expected: "PROVIDER_STREAM_IDLE_TIMEOUT",
+		},
+		{
+			name:     "idle too long",
+			values:   map[string]string{"PROVIDER_STREAM_IDLE_TIMEOUT": "6m"},
+			expected: "PROVIDER_STREAM_IDLE_TIMEOUT",
+		},
+		{
+			name:     "maximum parse",
+			values:   map[string]string{"PROVIDER_STREAM_MAX_DURATION": "later"},
+			expected: "PROVIDER_STREAM_MAX_DURATION",
+		},
+		{
+			name:     "maximum too long",
+			values:   map[string]string{"PROVIDER_STREAM_MAX_DURATION": "31m"},
+			expected: "PROVIDER_STREAM_MAX_DURATION",
+		},
+		{
+			name: "maximum shorter than idle",
+			values: map[string]string{
+				"PROVIDER_STREAM_IDLE_TIMEOUT": "2m",
+				"PROVIDER_STREAM_MAX_DURATION": "90s",
+			},
+			expected: "must not be shorter",
+		},
+	}
+
+	// 逐项加载错误配置并验证启动前聚合校验。
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Load(func(key string) (string, bool) {
+				value, ok := test.values[key]
+				return value, ok
+			})
+			if err == nil || !strings.Contains(err.Error(), test.expected) {
+				t.Fatalf("Load() error = %v, want %s", err, test.expected)
+			}
+		})
 	}
 }
 

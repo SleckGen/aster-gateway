@@ -12,7 +12,7 @@ import (
 // Kind 标识渠道使用的上游服务商协议。
 type Kind string
 
-// Day 05 支持的服务商协议枚举。
+// 支持的服务商协议枚举。
 const (
 	// KindOpenAI 表示 OpenAI 官方 API 协议。
 	KindOpenAI Kind = "openai"
@@ -20,7 +20,7 @@ const (
 
 // Valid 判断服务商协议是否受当前版本支持。
 func (k Kind) Valid() bool {
-	// Day 06 以前只允许配置 OpenAI 官方渠道。
+	// 当前只允许配置 OpenAI 官方渠道。
 	return k == KindOpenAI
 }
 

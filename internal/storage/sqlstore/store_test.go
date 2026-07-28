@@ -56,7 +56,7 @@ func TestOpenRejectsUnknownDriver(t *testing.T) {
 	}
 }
 
-// TestMigrateBackfillsProviderChannelNameKey 验证 Day05 旧表数据会获得 Unicode 折叠唯一键。
+// TestMigrateBackfillsProviderChannelNameKey 验证旧表数据会获得 Unicode 折叠唯一键。
 func TestMigrateBackfillsProviderChannelNameKey(t *testing.T) {
 	// Arrange：创建只应用到版本 4 的内存数据库。
 	ctx := context.Background()

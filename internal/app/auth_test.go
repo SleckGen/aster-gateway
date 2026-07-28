@@ -55,6 +55,16 @@ func newAuthFixture(t *testing.T) authFixture {
 
 // newAuthFixtureWithOpenAI 创建注入指定 OpenAI 客户端的完整认证夹具。
 func newAuthFixtureWithOpenAI(t *testing.T, openAIClient *openaiupstream.Client) authFixture {
+	// 默认不设置真实连接写时限，只有专门的网络测试显式覆盖该边界。
+	return newAuthFixtureWithOpenAIAndWriteTimeout(t, openAIClient, 0)
+}
+
+// newAuthFixtureWithOpenAIAndWriteTimeout 创建可控制单次响应写入时限的完整认证夹具。
+func newAuthFixtureWithOpenAIAndWriteTimeout(
+	t *testing.T,
+	openAIClient *openaiupstream.Client,
+	writeTimeout time.Duration,
+) authFixture {
 	// 标记为测试辅助函数，使依赖初始化失败定位到具体测试。
 	t.Helper()
 	// 1. 创建并迁移每个测试独享的内存数据库。
@@ -125,6 +135,7 @@ func newAuthFixtureWithOpenAI(t *testing.T, openAIClient *openaiupstream.Client)
 		APITokens:        apiTokens,
 		ProviderChannels: providerChannels,
 		OpenAI:           openAIClient,
+		WriteTimeout:     writeTimeout,
 	})
 	return authFixture{
 		handler:          handler,

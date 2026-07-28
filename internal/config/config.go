@@ -62,7 +62,7 @@ type HTTP struct {
 	ReadHeaderTimeout time.Duration
 	// ReadTimeout 限制读取完整请求的最长时间。
 	ReadTimeout time.Duration
-	// WriteTimeout 限制写入响应的最长时间。
+	// WriteTimeout 限制每次实际响应写入占用连接的最长时间。
 	WriteTimeout time.Duration
 	// IdleTimeout 限制 keep-alive 空闲连接的存活时间。
 	IdleTimeout time.Duration
@@ -112,8 +112,12 @@ type Security struct {
 
 // Upstream 描述模型服务商 HTTP 请求边界。
 type Upstream struct {
-	// RequestTimeout 是单次上游 HTTP 请求的总时限。
+	// RequestTimeout 限制模型发现和非流式请求总时长，也限制流式请求完整打开阶段。
 	RequestTimeout time.Duration
+	// StreamIdleTimeout 限制两个完整 SSE 事件之间的等待时长。
+	StreamIdleTimeout time.Duration
+	// StreamMaxDuration 限制单次 SSE 流的完整生命周期。
+	StreamMaxDuration time.Duration
 }
 
 // FromEnv 从当前进程环境变量加载并校验配置。
@@ -215,7 +219,9 @@ func Load(lookup LookupFunc) (Config, error) {
 		},
 		Security: Security{ProviderCredentialKey: credentialKey},
 		Upstream: Upstream{
-			RequestTimeout: durationValue("PROVIDER_REQUEST_TIMEOUT", 15*time.Second),
+			RequestTimeout:    durationValue("PROVIDER_REQUEST_TIMEOUT", 15*time.Second),
+			StreamIdleTimeout: durationValue("PROVIDER_STREAM_IDLE_TIMEOUT", time.Minute),
+			StreamMaxDuration: durationValue("PROVIDER_STREAM_MAX_DURATION", 10*time.Minute),
 		},
 	}
 
@@ -257,6 +263,18 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	if cfg.Upstream.RequestTimeout < time.Second || cfg.Upstream.RequestTimeout > 2*time.Minute {
 		issues = append(issues, "PROVIDER_REQUEST_TIMEOUT must be between 1s and 2m")
+	}
+	if cfg.Upstream.StreamIdleTimeout < time.Second || cfg.Upstream.StreamIdleTimeout > 5*time.Minute {
+		issues = append(issues, "PROVIDER_STREAM_IDLE_TIMEOUT must be between 1s and 5m")
+	}
+	if cfg.Upstream.StreamMaxDuration < time.Second || cfg.Upstream.StreamMaxDuration > 30*time.Minute {
+		issues = append(issues, "PROVIDER_STREAM_MAX_DURATION must be between 1s and 30m")
+	}
+	if cfg.Upstream.StreamMaxDuration < cfg.Upstream.StreamIdleTimeout {
+		issues = append(
+			issues,
+			"PROVIDER_STREAM_MAX_DURATION must not be shorter than PROVIDER_STREAM_IDLE_TIMEOUT",
+		)
 	}
 	// 5. 校验认证密钥、令牌有效期和密码哈希强度。
 	if cfg.Auth.Issuer == "" {
