@@ -25,12 +25,12 @@ const (
 	maxErrorResponseBytes = 64 << 10
 	// maxDiagnosticTokenBytes 是上游诊断标识允许的最大字节数。
 	maxDiagnosticTokenBytes = 128
-	// defaultChatCompletionStreamIdleTimeout 是简化构造器使用的事件空闲时限。
-	defaultChatCompletionStreamIdleTimeout = time.Minute
-	// defaultChatCompletionStreamMaxDuration 是简化构造器使用的单次流最大时长。
-	defaultChatCompletionStreamMaxDuration = 10 * time.Minute
-	// defaultChatCompletionStreamOpenTimeout 是简化构造器使用的连接建立时限。
-	defaultChatCompletionStreamOpenTimeout = 15 * time.Second
+	// defaultEventStreamIdleTimeout 是简化构造器使用的事件空闲时限。
+	defaultEventStreamIdleTimeout = time.Minute
+	// defaultEventStreamMaxDuration 是简化构造器使用的单次流最大时长。
+	defaultEventStreamMaxDuration = 10 * time.Minute
+	// defaultEventStreamOpenTimeout 是简化构造器使用的连接建立时限。
+	defaultEventStreamOpenTimeout = 15 * time.Second
 )
 
 // errResponseTooLarge 表示上游响应正文超过当前操作允许的硬上限。
@@ -126,9 +126,9 @@ func NewClient(httpClient HTTPDoer, userAgent string) (*Client, error) {
 		HTTPClient:        httpClient,
 		StreamHTTPClient:  httpClient,
 		UserAgent:         userAgent,
-		StreamOpenTimeout: defaultChatCompletionStreamOpenTimeout,
-		StreamIdleTimeout: defaultChatCompletionStreamIdleTimeout,
-		StreamMaxDuration: defaultChatCompletionStreamMaxDuration,
+		StreamOpenTimeout: defaultEventStreamOpenTimeout,
+		StreamIdleTimeout: defaultEventStreamIdleTimeout,
+		StreamMaxDuration: defaultEventStreamMaxDuration,
 	})
 }
 

@@ -15,23 +15,11 @@ import (
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
-// chatCompletionErrorEnvelope 是兼容 OpenAI 客户端的错误响应顶层结构。
-type chatCompletionErrorEnvelope struct {
-	// Error 保存稳定且经过脱敏的公开错误。
-	Error chatCompletionErrorBody `json:"error"`
-}
+// chatCompletionErrorEnvelope 保留聊天契约测试使用的公共错误顶层类型名称。
+type chatCompletionErrorEnvelope = openAIErrorEnvelope
 
-// chatCompletionErrorBody 定义公共模型接口的错误字段。
-type chatCompletionErrorBody struct {
-	// Message 是不包含内部实现、凭据或请求正文的公开说明。
-	Message string `json:"message"`
-	// Type 是兼容客户端用于错误分类的类型。
-	Type string `json:"type"`
-	// Param 是关联的请求参数；非字段错误编码为 null。
-	Param *string `json:"param"`
-	// Code 是供调用方稳定判断的网关错误码。
-	Code string `json:"code"`
-}
+// chatCompletionErrorBody 保留聊天契约测试使用的公共错误正文字段类型名称。
+type chatCompletionErrorBody = openAIErrorBody
 
 // registerChatCompletionRoutes 注册非流式和 SSE 流式 Chat Completions 公共接口。
 func registerChatCompletionRoutes(
@@ -204,68 +192,19 @@ func relayChatCompletionStream(
 	chatRequest openaiupstream.ChatCompletionRequest,
 	streamWriteTimeout time.Duration,
 ) {
-	// 1. 打开上游流；响应头、状态或媒体类型错误仍可返回标准 JSON。
-	stream, err := openAIClient.CreateChatCompletionStream(r.Context(), channel, chatRequest)
-	if err != nil {
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
-			return
-		}
-		writeChatCompletionUpstreamError(w, logger, err)
-		return
-	}
-	defer stream.Close()
-
-	// 2. 在提交下游 200 前预读并校验首个完整事件。
-	event, err := stream.Next()
-	if err != nil {
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
-			return
-		}
-		writeChatCompletionUpstreamError(w, logger, err)
-		return
-	}
-
-	// 3. 只设置固定安全响应头，不复制任何上游响应头或 hop-by-hop 字段。
-	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
-	w.Header().Set("X-Accel-Buffering", "no")
-	controller := http.NewResponseController(w)
-
-	// 4. 首个事件写入并刷新后 HTTP 状态即固定为 200。
-	if err := writeChatCompletionStreamEvent(
-		r.Context(),
+	// 复用公共 SSE 转发流程，并通过闭包绑定聊天请求和渠道。
+	relayOpenAIEventStream(
 		w,
-		controller,
-		event,
+		r,
+		logger,
+		"chat_completions",
+		func(ctx context.Context) (*openaiupstream.EventStream, error) {
+			// 具体协议入口负责验证 Chat Completions 请求并打开固定上游路径。
+			return openAIClient.CreateChatCompletionStream(ctx, channel, chatRequest)
+		},
+		knownChatCompletionErrorParam,
 		streamWriteTimeout,
-	); err != nil {
-		logChatCompletionStreamTermination(logger, r, err)
-		return
-	}
-	if event.Done {
-		return
-	}
-
-	// 5. 后续事件只能继续 SSE 或结束连接，绝不在已提交响应中写入 JSON 错误。
-	for {
-		event, err = stream.Next()
-		if err != nil {
-			logChatCompletionStreamTermination(logger, r, err)
-			return
-		}
-		if err := writeChatCompletionStreamEvent(
-			r.Context(),
-			w,
-			controller,
-			event,
-			streamWriteTimeout,
-		); err != nil {
-			logChatCompletionStreamTermination(logger, r, err)
-			return
-		}
-		if event.Done {
-			return
-		}
-	}
+	)
 }
 
 // writeChatCompletionStreamEvent 写入一个完整事件并立即刷新连接。
@@ -276,37 +215,8 @@ func writeChatCompletionStreamEvent(
 	event openaiupstream.ChatCompletionStreamEvent,
 	writeTimeout time.Duration,
 ) error {
-	// 1. 写入前重新确认下游连接仍然有效。
-	if err := ctx.Err(); err != nil {
-		return err
-	}
-	// 2. 每个事件单独设置写截止时间，避免慢客户端无限占用连接。
-	deadlineManaged := false
-	if writeTimeout > 0 {
-		writeDeadline := time.Now().Add(writeTimeout)
-		err := controller.SetWriteDeadline(writeDeadline)
-		if err == nil {
-			deadlineManaged = true
-		} else if !errors.Is(err, http.ErrNotSupported) {
-			return err
-		}
-	}
-	// 事件刷新完成后立即清除绝对时限，使下一段合法空闲时间不会继承本次写入期限。
-	if deadlineManaged {
-		defer func() {
-			_ = controller.SetWriteDeadline(time.Time{})
-		}()
-	}
-	// 3. 只写已经完成校验的完整事件，并识别异常短写。
-	written, err := w.Write(event.Bytes)
-	if err != nil {
-		return err
-	}
-	if written != len(event.Bytes) {
-		return io.ErrShortWrite
-	}
-	// 4. Flush 与前面的正文写入共享同一时限，保证完整事件及时到达客户端。
-	return controller.Flush()
+	// 保留既有测试入口并委托给公共 OpenAI SSE 写入器。
+	return writeOpenAIStreamEvent(ctx, w, controller, event, writeTimeout)
 }
 
 // logChatCompletionStreamTermination 记录不包含请求或事件内容的固定流结束分类。
@@ -315,156 +225,44 @@ func logChatCompletionStreamTermination(
 	r *http.Request,
 	err error,
 ) {
-	// 客户端主动取消或写连接关闭属于正常生命周期，只保留 debug 诊断。
-	if r.Context().Err() != nil || errors.Is(err, context.Canceled) {
-		logger.Debug("chat completion stream client disconnected")
-		return
-	}
-	// 上游错误只记录稳定分类，不写入底层错误文本或 SSE 内容。
-	switch {
-	case errors.Is(err, openaiupstream.ErrTimeout):
-		logger.Warn("OpenAI chat completion stream timed out")
-	case errors.Is(err, openaiupstream.ErrInvalidResponse):
-		logger.Warn("OpenAI chat completion stream returned invalid response")
-	case errors.Is(err, openaiupstream.ErrUnavailable):
-		logger.Warn("OpenAI chat completion stream became unavailable")
-	default:
-		logger.Debug("chat completion stream client connection closed")
-	}
+	// 保留既有聊天入口名称并使用固定操作标签。
+	logOpenAIStreamTermination(logger, r, "chat_completions", err)
 }
 
 // writeChatCompletionAuthenticationError 写入统一的下游 API Token 认证失败。
 func writeChatCompletionAuthenticationError(w http.ResponseWriter) {
-	// WWW-Authenticate 允许标准 HTTP 客户端识别 Bearer 认证挑战。
-	w.Header().Set("WWW-Authenticate", "Bearer")
-	writeChatCompletionError(
-		w,
-		http.StatusUnauthorized,
-		"invalid API key",
-		"invalid_request_error",
-		"",
-		"invalid_api_key",
-	)
+	// 复用公共 OpenAI 错误写入器，并应用聊天字段白名单。
+	writeOpenAIAuthenticationError(w, knownChatCompletionErrorParam)
 }
 
 // writeChatCompletionChannelError 把唯一渠道选择错误映射为固定 503。
 func writeChatCompletionChannelError(w http.ResponseWriter, logger *slog.Logger, err error) {
-	// 没有渠道和多个渠道对调用方使用相同结果，歧义原因只进入服务端日志。
-	switch {
-	case errors.Is(err, provider.ErrNoActiveChannel):
-		logger.Warn("chat completion has no active OpenAI channel")
-	case errors.Is(err, provider.ErrAmbiguousActiveChannels):
-		logger.Warn("chat completion has multiple active OpenAI channels")
-	default:
-		logger.Error("chat completion channel resolution failed", "error", err)
-	}
-	writeChatCompletionError(
+	// 复用公共渠道映射，并使用固定操作名区分日志来源。
+	writeOpenAIChannelError(
 		w,
-		http.StatusServiceUnavailable,
-		"provider is unavailable",
-		"api_error",
-		"",
-		"provider_unavailable",
+		logger,
+		"chat_completions",
+		err,
+		knownChatCompletionErrorParam,
 	)
 }
 
 // writeChatCompletionUpstreamError 把上游失败映射为稳定公共错误。
 func writeChatCompletionUpstreamError(w http.ResponseWriter, logger *slog.Logger, err error) {
-	// upstreamErr 只包含经过字符和长度限制的安全诊断字段。
-	var upstreamErr *openaiupstream.Error
-	_ = errors.As(err, &upstreamErr)
-
-	// 先识别除认证和限流外的上游 4xx，因为它们表示模型或参数被拒绝。
-	if upstreamErr != nil &&
-		upstreamErr.StatusCode >= http.StatusBadRequest &&
-		upstreamErr.StatusCode < http.StatusInternalServerError &&
-		upstreamErr.StatusCode != http.StatusUnauthorized &&
-		upstreamErr.StatusCode != http.StatusForbidden &&
-		upstreamErr.StatusCode != http.StatusTooManyRequests {
-		logger.Warn("OpenAI rejected chat completion request", "status", upstreamErr.StatusCode)
-		writeChatCompletionError(
-			w,
-			http.StatusBadRequest,
-			"provider rejected the request",
-			"invalid_request_error",
-			"",
-			"provider_rejected_request",
-		)
-		return
-	}
-
-	// 其余稳定分类使用固定状态和文案，不转发上游错误正文。
-	switch {
-	case errors.Is(err, openaiupstream.ErrAuthentication):
-		logger.Warn("OpenAI chat completion authentication failed", "status", chatCompletionUpstreamStatus(upstreamErr))
-		writeChatCompletionError(
-			w,
-			http.StatusBadGateway,
-			"provider authentication failed",
-			"api_error",
-			"",
-			"provider_authentication_failed",
-		)
-	case errors.Is(err, openaiupstream.ErrRateLimited):
-		logger.Warn("OpenAI chat completion rate limited", "status", chatCompletionUpstreamStatus(upstreamErr))
-		writeChatCompletionError(
-			w,
-			http.StatusTooManyRequests,
-			"provider rate limited the request",
-			"rate_limit_error",
-			"",
-			"provider_rate_limited",
-		)
-	case errors.Is(err, openaiupstream.ErrTimeout):
-		logger.Warn("OpenAI chat completion timed out", "status", chatCompletionUpstreamStatus(upstreamErr))
-		writeChatCompletionError(
-			w,
-			http.StatusGatewayTimeout,
-			"provider request timed out",
-			"api_error",
-			"",
-			"provider_timeout",
-		)
-	case errors.Is(err, openaiupstream.ErrUnavailable):
-		logger.Warn("OpenAI chat completion unavailable", "status", chatCompletionUpstreamStatus(upstreamErr))
-		writeChatCompletionError(
-			w,
-			http.StatusBadGateway,
-			"provider is unavailable",
-			"api_error",
-			"",
-			"provider_unavailable",
-		)
-	case errors.Is(err, openaiupstream.ErrInvalidResponse):
-		logger.Warn("OpenAI chat completion returned invalid response", "status", chatCompletionUpstreamStatus(upstreamErr))
-		writeChatCompletionError(
-			w,
-			http.StatusBadGateway,
-			"provider returned an invalid response",
-			"api_error",
-			"",
-			"provider_invalid_response",
-		)
-	default:
-		logger.Error("OpenAI chat completion failed")
-		writeChatCompletionError(
-			w,
-			http.StatusInternalServerError,
-			"gateway request failed",
-			"api_error",
-			"",
-			"internal_error",
-		)
-	}
+	// 复用公共上游分类，并使用固定操作名区分日志来源。
+	writeOpenAIUpstreamError(
+		w,
+		logger,
+		"chat_completions",
+		err,
+		knownChatCompletionErrorParam,
+	)
 }
 
 // chatCompletionUpstreamStatus 返回可以安全记录的上游 HTTP 状态。
 func chatCompletionUpstreamStatus(upstreamErr *openaiupstream.Error) int {
-	// 网络错误没有上游状态，统一记录为零。
-	if upstreamErr == nil {
-		return 0
-	}
-	return upstreamErr.StatusCode
+	// 保留既有测试辅助名称并委托给公共实现。
+	return openAIUpstreamStatus(upstreamErr)
 }
 
 // writeChatCompletionError 写入 OpenAI 形状的脱敏错误对象。
@@ -476,34 +274,37 @@ func writeChatCompletionError(
 	paramName string,
 	code string,
 ) {
-	// param 仅在字段错误时指向固定字段名，其他错误编码为 JSON null。
-	var param *string
-	if knownChatCompletionErrorParam(paramName) {
-		param = &paramName
-	}
-	httpx.WriteJSON(w, status, chatCompletionErrorEnvelope{
-		Error: chatCompletionErrorBody{
-			Message: message,
-			Type:    errorType,
-			Param:   param,
-			Code:    code,
-		},
-	})
+	// 保留既有聊天入口名称并应用聊天字段白名单。
+	writeOpenAICompatibleError(
+		w,
+		status,
+		message,
+		errorType,
+		paramName,
+		code,
+		knownChatCompletionErrorParam,
+	)
 }
 
-// prepareChatCompletionRequest 清除聊天路由的请求级写时限并限制请求正文。
-func prepareChatCompletionRequest(next http.Handler) http.Handler {
+// prepareOpenAIModelRequest 清除模型路由的请求级写时限并限制请求正文。
+func prepareOpenAIModelRequest(next http.Handler) http.Handler {
 	// 返回闭包以便连接控制器和 MaxBytesReader 看到原始 net/http ResponseWriter。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
-		// 只处理精确公共路径；其他管理接口继续使用服务器级时限和各自解码边界。
-		if r.URL.Path == "/v1/chat/completions" && r.Body != nil {
+		// 只处理精确公共模型路径；管理接口继续使用服务器级时限和各自解码边界。
+		isModelRequest := r.URL.Path == "/v1/chat/completions" ||
+			r.URL.Path == "/v1/responses"
+		if isModelRequest && r.Body != nil {
 			// 1. 在服务器绝对 WriteTimeout 到期前立即清除，后续只限制每次实际写入。
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
-			// 2. 无论流式或非流式，请求正文都使用相同的 16 MiB 硬上限。
+			// 2. 根据精确端点选择协议自己的正文上限，避免未来调整时相互耦合。
+			maxRequestBytes := openaiupstream.MaxChatCompletionRequestBytes
+			if r.URL.Path == "/v1/responses" {
+				maxRequestBytes = openaiupstream.MaxResponseRequestBytes
+			}
 			r.Body = http.MaxBytesReader(
 				w,
 				r.Body,
-				openaiupstream.MaxChatCompletionRequestBytes,
+				maxRequestBytes,
 			)
 		}
 		next.ServeHTTP(w, r)

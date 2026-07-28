@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现，以及非流式与 SSE 流式 Chat Completions 转发。智能路由和额度管理将在后续能力设计完成后逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现，以及非流式与 SSE 流式 Chat Completions、Responses API 转发。智能路由和额度管理将在后续能力设计完成后逐步实现。
 
 ## 项目结构
 
@@ -132,6 +132,7 @@ docker run --rm -p 8080:8080 \
 | 方法 | 路径 | 权限 | 作用 |
 | --- | --- | --- | --- |
 | `POST` | `/v1/chat/completions` | 下游 API Token | 转发非流式或 SSE 流式 OpenAI Chat Completions 请求 |
+| `POST` | `/v1/responses` | 下游 API Token | 转发非流式或语义化 SSE 流式 OpenAI Responses 请求 |
 
 调用方使用创建时一次性返回的 `ag_...` 令牌作为 Bearer API Key。为了在路由策略尚未启用时保持结果确定，数据库中必须恰好存在一个状态为 `active` 的 `openai` 渠道；没有启用渠道或同时启用了多个渠道都会返回 `503 provider_unavailable`，服务不会静默选择任意渠道。
 
@@ -171,20 +172,52 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
   }'
 ```
 
+Responses 非流式请求示例：
+
+```bash
+curl http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer <ag-api-token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4.1-mini",
+    "input": "请用一句话介绍 Aster Gateway",
+    "store": false
+  }'
+```
+
+Responses 流式请求使用语义化事件，并以 `response.completed`、`response.failed`、`response.incomplete` 或 `error` 结束：
+
+```bash
+curl -N http://127.0.0.1:8080/v1/responses \
+  -H "Authorization: Bearer <ag-api-token>" \
+  -H "Content-Type: application/json" \
+  -d '{
+    "model": "gpt-4.1-mini",
+    "input": "请逐步说明 Responses API 的事件流",
+    "store": false,
+    "stream": true,
+    "stream_options": {
+      "include_obfuscation": false
+    }
+  }'
+```
+
 当前转发契约：
 
 - `stream` 省略或设为 `false` 时返回完整 JSON；设为 `true` 时返回 `text/event-stream`。
-- SSE 只按完整事件写入并立即刷新；普通块、工具调用增量、最终用量块和 `data: [DONE]` 保持原始协议语义。
-- `stream_options` 只允许用于流式请求；`include_usage` 和 `include_obfuscation` 若出现必须为布尔值，未知扩展字段保持透明。
-- 单个请求体上限为 16 MiB，适用于文本、工具定义和限额内的内联多模态内容。
-- `tools`、`tool_choice`、多模态 `content`、结构化输出和其他官方扩展字段会以原始 JSON 语义转发。
-- 网关不执行工具、不下载媒体，也不把请求正文写入日志。
-- 非流式成功响应经过 16 MiB 大小限制和最低 `chat.completion` 契约校验后完整返回，未知字段不会因固定 DTO 被删除。
-- 单个 SSE 事件上限为 2 MiB；整段流不会完整缓冲、写入磁盘或记录到日志。
+- Chat Completions 保留 `chat.completion.chunk`、最终用量块和 `data: [DONE]`；Responses 保留带 `type` 的语义事件，不使用 `[DONE]`。
+- `stream_options` 只允许用于流式请求。Chat Completions 校验 `include_usage` 和 `include_obfuscation`；Responses 校验 `include_obfuscation`，未知扩展字段保持透明。
+- 两个接口的请求体和非流式成功响应上限均为 16 MiB。Chat Completions 单个 SSE 事件上限为 2 MiB；Responses 最终事件可能携带完整对象，因此单事件上限为 16 MiB。
+- `input`、`messages`、`tools`、`tool_choice`、多模态内容、结构化输出、状态引用和其他官方扩展字段以原始 JSON 语义转发。
+- 网关不执行工具、不下载媒体，也不把请求正文、SSE 事件或模型输出写入日志。
+- 非流式成功响应经过最低 `chat.completion` 或 `response` 对象契约校验后完整返回，未知字段不会因固定 DTO 被删除。
+- SSE 只按完整事件写入并立即刷新；整段流不会完整缓冲、写入磁盘或记录到日志。
 - 客户端断开会取消对应上游请求。流式响应分别限制完整打开阶段、事件空闲时间、整段最大时长和每个下游事件写入时间。
 - 首事件提交前的上游错误仍返回 OpenAI 形状 JSON；提交 200 后的超时或异常只结束 SSE，不会把 JSON 错误混入事件流。
 - 每个请求最多调用上游一次；非流式和流式请求都不会自动重试，避免重复生成和重复计费。
 - 成功与错误响应都设置 `Cache-Control: no-store`。
+
+OpenAI 官方说明 Responses 默认会存储。Aster Gateway 不会静默插入或改写 `store`；需要无状态调用时请显式设置 `"store": false`。
 
 常见错误：
 
@@ -199,7 +232,7 @@ curl -N http://127.0.0.1:8080/v1/chat/completions \
 | `502` | `provider_authentication_failed` / `provider_unavailable` | 上游凭据或服务异常 |
 | `504` | `provider_timeout` | 上游请求超过配置时限 |
 
-请求格式以 [OpenAI Chat Completions 官方接口](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 为依据。Aster Gateway 只使用管理员明确配置的服务商 API Key，不支持消费者 ChatGPT 账号转换或账号池。
+请求格式以 [OpenAI Chat Completions 官方接口](https://developers.openai.com/api/reference/resources/chat/subresources/completions/methods/create) 和 [OpenAI Responses 官方接口](https://developers.openai.com/api/reference/resources/responses/methods/create) 为依据。Aster Gateway 只使用管理员明确配置的服务商 API Key，不支持消费者 ChatGPT 账号转换或账号池。
 
 ## 启动前端
 
@@ -246,11 +279,11 @@ make check
 - 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
 - OpenAI 官方 API Key 鉴权和实时模型发现。
 - 上游超时、限流、认证、不可用及异常响应的稳定错误映射。
-- 使用下游 API Token 的非流式与 SSE 流式 Chat Completions 公共接口。
+- 使用下游 API Token 的 Chat Completions 与 Responses 公共接口，均支持非流式和 SSE 流式调用。
 - 工具调用、多模态内容、结构化输出和未来 JSON 字段透明转发。
 - 唯一启用渠道的确定性选择和上下游 Bearer 凭据隔离。
 - 请求、非流式响应与 SSE 单事件大小限制，以及 OpenAI 形状错误响应。
-- SSE 完整事件校验、逐事件刷新、`[DONE]` 终止和最终用量块。
+- SSE 完整事件校验与逐事件刷新；Chat Completions 支持 `[DONE]` 及最终用量块，Responses 支持语义化终止事件。
 - 客户端断开取消、流空闲超时、最大时长和逐事件写截止时间。
 - React/TypeScript 运维界面基础。
 - Go 单元测试和静态检查。
@@ -260,7 +293,9 @@ make check
 
 ## 安全边界
 
-当前能力允许管理员保存明确授权的模型服务商 API 凭据，并通过下游 API Token 发起非流式或 SSE 流式 Chat Completions 请求；不包含消费者账号转换或账号池。下游 API Token 只授权应用调用网关，不代表任何上游模型账户。上游凭据只在请求生命周期内解密，并替换下游 Authorization 后发送。主密钥轮换、完整 SSRF 防护、调用审计和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
+当前能力允许管理员保存明确授权的模型服务商 API 凭据，并通过下游 API Token 发起非流式或 SSE 流式 Chat Completions 与 Responses 请求；不包含消费者账号转换或账号池。下游 API Token 只授权应用调用网关，不代表任何上游模型账户。上游凭据只在请求生命周期内解密，并替换下游 Authorization 后发送。
+
+Responses 的 `store`、`previous_response_id` 和会话相关字段会按原始 JSON 透明转发，网关目前不会把上游响应资源的所有权绑定到具体下游令牌。只应向受信任的调用方开放该接口；不需要上游存储时应显式设置 `"store": false`。主密钥轮换、完整 SSRF 防护、响应资源生命周期隔离、调用审计和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
 
 ## 开发方式
 

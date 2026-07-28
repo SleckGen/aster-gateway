@@ -15,12 +15,17 @@ const milestones = [
   { label: 'Client access', detail: 'One-time API tokens with verification and revocation', state: 'active' },
   {
     label: 'Provider fabric',
-    detail: 'Encrypted channels, live discovery, and non-streaming chat completions',
+    detail: 'Encrypted channels, live discovery, and isolated provider credentials',
     state: 'active',
   },
   {
     label: 'Stream transport',
     detail: 'SSE framing, cancellation, bounded lifetimes, and immediate flushing',
+    state: 'active',
+  },
+  {
+    label: 'Responses protocol',
+    detail: 'Transparent JSON and typed SSE events for the OpenAI Responses API',
     state: 'active',
   },
 ]
@@ -56,7 +61,7 @@ export function App() {
           <span className="brand-mark">AG</span>
           <span>Aster Gateway</span>
         </a>
-        <span className="capability-chip">CHAT COMPLETIONS · STREAMING READY</span>
+        <span className="capability-chip">CHAT · RESPONSES · STREAMING READY</span>
       </nav>
 
       <section className="hero" id="top">
