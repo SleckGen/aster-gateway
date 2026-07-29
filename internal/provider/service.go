@@ -200,7 +200,7 @@ func normalizeChannel(input CreateInput) (string, Kind, string, Status, error) {
 	}
 	// 2. 当前版本只接受已经实现独立适配器边界的服务商类型。
 	if !input.Provider.Valid() {
-		return "", "", "", "", &ValidationError{Message: "provider must be openai or anthropic"}
+		return "", "", "", "", &ValidationError{Message: "provider must be openai, anthropic, or gemini"}
 	}
 	// 3. 地址必须是无凭据、查询和片段的 HTTPS 根地址。
 	parsed, err := url.Parse(strings.TrimSpace(input.BaseURL))

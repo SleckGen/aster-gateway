@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及经过独立转换测试的 Anthropic Messages 内部适配器。Anthropic 适配器尚未接入公开接口的生产选路；智能路由和额度管理将在后续能力设计完成后逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及经过独立转换测试的 Anthropic Messages 与 Gemini GenerateContent 内部适配器。Anthropic 和 Gemini 适配器尚未接入公开接口的生产选路；智能路由和额度管理将在后续能力设计完成后逐步实现。
 
 ## 项目结构
 
@@ -124,9 +124,9 @@ docker run --rm -p 8080:8080 \
 
 下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口只返回公开前缀、状态、过期时间和使用时间。请在创建后立即把完整令牌保存到安全的密钥管理系统。
 
-服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。当前可保存 `openai` 和 `anthropic` 渠道；新渠道默认禁用，管理员确认配置后才能显式启用。
+服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。当前可保存 `openai`、`anthropic` 和 `gemini` 三类渠道；新渠道默认禁用，管理员确认配置后才能显式启用。
 
-启用的 `openai` 渠道可以通过模型发现接口调用官方 `GET /models`。请求使用 Bearer API Key、受配置超时限制并拒绝重定向；返回模型以当前渠道凭据实际可访问的集合为准，不硬编码“最新模型”。模型发现结果不会写入数据库。当前模型发现操作不适用于 `anthropic` 渠道，调用时会返回明确的能力不支持错误。
+当前模型发现仅支持启用的 `openai` 渠道，并通过官方 `GET /models` 实时读取结果。请求使用 Bearer API Key、受配置超时限制并拒绝重定向；返回模型以当前渠道凭据实际可访问的集合为准，不硬编码“最新模型”。模型发现结果不会写入数据库。`anthropic` 和 `gemini` 渠道调用该接口时，会在解密凭据前返回明确的能力不支持错误。
 
 ## 模型调用接口
 
@@ -281,6 +281,7 @@ make check
 - 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
 - OpenAI 官方 API Key 鉴权和实时模型发现。
 - Anthropic Messages 请求、非流式响应和 SSE 事件的内部双向适配及安全上游客户端。
+- Gemini GenerateContent 请求、非流式响应和 SSE 事件的内部双向适配及安全上游客户端。
 - 上游超时、限流、认证、不可用及异常响应的稳定错误映射。
 - 使用下游 API Token 的 Chat Completions 与 Responses 公共接口，均支持非流式和 SSE 流式调用。
 - 工具调用、多模态内容、结构化输出和未来 JSON 字段透明转发。

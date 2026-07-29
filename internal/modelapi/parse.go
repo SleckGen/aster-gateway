@@ -15,6 +15,8 @@ import (
 const (
 	// maxJSONDepth 防止异常深层 JSON 在重复字段检查阶段耗尽调用栈。
 	maxJSONDepth = 256
+	// maxThoughtSignatureBytes 限制单个 Google 思考签名的原始字节数。
+	maxThoughtSignatureBytes = 64 << 10
 )
 
 // 严格 JSON 检查使用的固定内部错误不会包含输入内容。
@@ -698,7 +700,7 @@ func parseImageDataURL(value string) (ImageSource, error) {
 	if len(headerParts) != 2 || !strings.EqualFold(headerParts[1], "base64") {
 		return ImageSource{}, invalidImageDataError()
 	}
-	// 2. MIME 类型只允许 Anthropic Messages 当前支持的图片集合。
+	// 2. MIME 类型允许当前已支持供应商图片格式的并集。
 	mediaType := strings.ToLower(headerParts[0])
 	if !supportedImageMediaType(mediaType) {
 		return ImageSource{}, invalidImageDataError()
@@ -728,11 +730,11 @@ func invalidImageDataError() *ConversionError {
 	)
 }
 
-// supportedImageMediaType 判断 MIME 类型是否可以无损转换给 Anthropic。
+// supportedImageMediaType 判断 MIME 类型是否可以无损转换给任一已支持供应商。
 func supportedImageMediaType(mediaType string) bool {
-	// 1. 当前公开 Messages 协议支持四种常见位图类型。
+	// 1. 白名单取 Anthropic 与 Gemini 当前公开图片格式的并集。
 	switch mediaType {
-	case "image/jpeg", "image/png", "image/gif", "image/webp":
+	case "image/jpeg", "image/png", "image/gif", "image/webp", "image/heic", "image/heif":
 		return true
 	default:
 		return false
@@ -750,12 +752,19 @@ func parseToolCalls(rawValue json.RawMessage) ([]ToolCall, error) {
 	calls := make([]ToolCall, 0, len(rawCalls))
 	seenIDs := make(map[string]struct{}, len(rawCalls))
 	for _, rawCall := range rawCalls {
-		// 2. 调用对象只允许 id、type 和 function。
+		// 2. 调用对象只允许 id、type、function 和 Google 兼容扩展。
 		fields, parseErr := decodeJSONObject(rawCall, "messages", false)
 		if parseErr != nil {
 			return nil, parseErr
 		}
-		if parseErr = rejectUnknownNestedFields(fields, "messages", "id", "type", "function"); parseErr != nil {
+		if parseErr = rejectUnknownNestedFields(
+			fields,
+			"messages",
+			"id",
+			"type",
+			"function",
+			"extra_content",
+		); parseErr != nil {
 			return nil, parseErr
 		}
 		rawID, idExists := fields["id"]
@@ -841,9 +850,83 @@ func parseToolCalls(rawValue json.RawMessage) ([]ToolCall, error) {
 		if argumentsErr != nil {
 			return nil, argumentsErr
 		}
-		calls = append(calls, ToolCall{ID: id, Name: name, Arguments: arguments})
+		// 4. 可选 Google 兼容扩展必须保持固定层级且只包含非空思考签名。
+		thoughtSignature, signatureErr := parseThoughtSignature(fields["extra_content"])
+		if signatureErr != nil {
+			return nil, signatureErr
+		}
+		calls = append(calls, ToolCall{
+			ID:               id,
+			Name:             name,
+			Arguments:        arguments,
+			ThoughtSignature: thoughtSignature,
+		})
 	}
 	return calls, nil
+}
+
+// parseThoughtSignature 严格解析工具调用中的 Google 思考签名兼容扩展。
+func parseThoughtSignature(rawValue json.RawMessage) (string, error) {
+	// 1. 字段省略时保留空值，表示历史中没有可回传的真实签名。
+	if rawValue == nil {
+		return "", nil
+	}
+
+	// 2. extra_content 只能包含 google 对象。
+	extraFields, err := decodeJSONObject(rawValue, "messages", false)
+	if err != nil {
+		return "", err
+	}
+	if err := rejectUnknownNestedFields(extraFields, "messages", "google"); err != nil {
+		return "", err
+	}
+	rawGoogle, googleExists := extraFields["google"]
+	if !googleExists {
+		return "", newConversionError(
+			ConversionCodeMissingRequired,
+			"messages",
+			"extra_content.google is required",
+		)
+	}
+
+	// 3. google 只能包含 thought_signature 字符串。
+	googleFields, err := decodeJSONObject(rawGoogle, "messages", false)
+	if err != nil {
+		return "", err
+	}
+	if err := rejectUnknownNestedFields(
+		googleFields,
+		"messages",
+		"thought_signature",
+	); err != nil {
+		return "", err
+	}
+	rawSignature, signatureExists := googleFields["thought_signature"]
+	if !signatureExists {
+		return "", newConversionError(
+			ConversionCodeMissingRequired,
+			"messages",
+			"thought_signature is required",
+		)
+	}
+
+	// 4. 签名保持原值，拒绝空值和超过协议资源上限的输入。
+	var signature string
+	if err := json.Unmarshal(rawSignature, &signature); err != nil {
+		return "", newConversionError(
+			ConversionCodeInvalidType,
+			"messages",
+			"thought_signature must be a string",
+		)
+	}
+	if signature == "" || len(signature) > maxThoughtSignatureBytes {
+		return "", newConversionError(
+			ConversionCodeUnsupportedValue,
+			"messages",
+			"thought_signature must be a non-empty string within the size limit",
+		)
+	}
+	return signature, nil
 }
 
 // parseStreamingOptions 解析 stream 与本地 include_usage 输出控制。

@@ -16,6 +16,25 @@ type memoryStore struct {
 	channels map[string]Channel
 }
 
+// openTrackingProtector 记录测试期间是否尝试解密渠道凭据。
+type openTrackingProtector struct {
+	// openCalls 统计 Open 方法被调用的次数。
+	openCalls int
+}
+
+// Seal 返回仅用于协议守卫测试的固定密文。
+func (p *openTrackingProtector) Seal(_, _ string) (string, error) {
+	// 1. 该测试不验证加密实现，因此返回不包含输入内容的固定占位值。
+	return "sealed-test-credential", nil
+}
+
+// Open 记录解密尝试并返回测试凭据。
+func (p *openTrackingProtector) Open(_, _ string) (string, error) {
+	// 1. 增加调用计数，供测试确认协议不匹配时不会触达解密边界。
+	p.openCalls++
+	return "opened-test-credential", nil
+}
+
 // CreateProviderChannel 保存渠道并补充固定测试时间。
 func (s *memoryStore) CreateProviderChannel(_ context.Context, channel Channel) (Channel, error) {
 	// 模拟名称大小写不敏感唯一约束。
@@ -176,7 +195,7 @@ func TestServiceAnthropicChannelLifecycle(t *testing.T) {
 	if err != nil {
 		t.Fatalf("NewService() error = %v", err)
 	}
-	if !KindOpenAI.Valid() || !KindAnthropic.Valid() || Kind("unknown").Valid() {
+	if !KindOpenAI.Valid() || !KindAnthropic.Valid() || !KindGemini.Valid() || Kind("unknown").Valid() {
 		t.Fatal("provider kind validation does not match supported protocols")
 	}
 
@@ -217,6 +236,86 @@ func TestServiceAnthropicChannelLifecycle(t *testing.T) {
 	resolved, err = service.ResolveForKind(context.Background(), created.ID, KindAnthropic)
 	if err != nil || resolved.Credential != secondCredential {
 		t.Fatalf("rotated ResolveForKind() = %+v, %v", resolved.Channel, err)
+	}
+}
+
+// TestServiceGeminiChannelLifecycle 验证 Gemini 渠道可以创建、启用并按协议安全解析。
+func TestServiceGeminiChannelLifecycle(t *testing.T) {
+	// 1. 创建真实凭据保护器和内存仓储，覆盖 Gemini 渠道的完整加解密边界。
+	protector, err := credential.New([]byte("0123456789abcdef0123456789abcdef"), nil)
+	if err != nil {
+		t.Fatalf("credential.New() error = %v", err)
+	}
+	store := &memoryStore{channels: make(map[string]Channel)}
+	service, err := NewService(store, protector)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	// 2. 创建默认禁用的 Gemini 渠道，并确认协议、名称和根地址均完成规范化。
+	geminiCredential := "test-gemini-api-key"
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:       " Gemini primary ",
+		Provider:   KindGemini,
+		BaseURL:    "https://generativelanguage.googleapis.com/v1beta/",
+		Credential: geminiCredential,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if created.Name != "Gemini primary" ||
+		created.Provider != KindGemini ||
+		created.Status != StatusDisabled ||
+		created.BaseURL != "https://generativelanguage.googleapis.com/v1beta" {
+		t.Fatalf("created Gemini channel = %+v", created)
+	}
+
+	// 3. 启用渠道后，Gemini 协议解析应返回原始凭据和公开渠道配置。
+	if _, err := service.SetStatus(context.Background(), created.ID, StatusActive); err != nil {
+		t.Fatalf("SetStatus() error = %v", err)
+	}
+	resolved, err := service.ResolveForKind(context.Background(), created.ID, KindGemini)
+	if err != nil ||
+		resolved.Channel.ID != created.ID ||
+		resolved.Channel.Provider != KindGemini ||
+		resolved.Credential != geminiCredential {
+		t.Fatalf("ResolveForKind(gemini) = %+v, %v", resolved, err)
+	}
+
+	// 4. OpenAI 专属操作必须在凭据进入错误适配器前拒绝 Gemini 渠道。
+	if _, err := service.ResolveForKind(context.Background(), created.ID, KindOpenAI); !errors.Is(err, ErrProviderOperationUnsupported) {
+		t.Fatalf("ResolveForKind(openai) error = %v", err)
+	}
+}
+
+// TestServiceRejectsGeminiBeforeCredentialDecryption 验证 OpenAI 专属操作不会解密 Gemini 凭据。
+func TestServiceRejectsGeminiBeforeCredentialDecryption(t *testing.T) {
+	// 1. 预置一个启用的 Gemini 渠道，并使用可观察解密次数的测试保护器。
+	channelID := "00112233445566778899aabbccddeeff"
+	store := &memoryStore{channels: map[string]Channel{
+		channelID: {
+			ID:                  channelID,
+			Name:                "Gemini primary",
+			Provider:            KindGemini,
+			BaseURL:             "https://generativelanguage.googleapis.com/v1beta",
+			EncryptedCredential: "invalid-envelope-that-must-not-be-opened",
+			Status:              StatusActive,
+		},
+	}}
+	protector := &openTrackingProtector{}
+	service, err := NewService(store, protector)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	// 2. 以 OpenAI 协议解析 Gemini 渠道，应得到稳定的能力不支持错误。
+	if _, err := service.ResolveForKind(context.Background(), channelID, KindOpenAI); !errors.Is(err, ErrProviderOperationUnsupported) {
+		t.Fatalf("ResolveForKind(openai) error = %v", err)
+	}
+
+	// 3. 协议守卫必须先于凭据解密执行。
+	if protector.openCalls != 0 {
+		t.Fatalf("credential Open() calls = %d, want 0", protector.openCalls)
 	}
 }
 
@@ -289,7 +388,7 @@ func TestServiceRejectsInvalidCreateInput(t *testing.T) {
 		{
 			name:            "provider",
 			mutate:          func(input *CreateInput) { input.Provider = "unknown" },
-			expectedMessage: "provider must be openai or anthropic",
+			expectedMessage: "provider must be openai, anthropic, or gemini",
 		},
 		{name: "http URL", mutate: func(input *CreateInput) { input.BaseURL = "http://api.openai.com/v1" }},
 		{name: "URL empty hostname", mutate: func(input *CreateInput) { input.BaseURL = "https://:443/v1" }},

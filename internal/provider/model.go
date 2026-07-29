@@ -18,12 +18,14 @@ const (
 	KindOpenAI Kind = "openai"
 	// KindAnthropic 表示 Anthropic Messages API 协议。
 	KindAnthropic Kind = "anthropic"
+	// KindGemini 表示 Google Gemini GenerateContent API 协议。
+	KindGemini Kind = "gemini"
 )
 
 // Valid 判断服务商协议是否受当前版本支持。
 func (k Kind) Valid() bool {
-	// 1. 当前允许配置已经具备独立适配器边界的 OpenAI 与 Anthropic 渠道。
-	return k == KindOpenAI || k == KindAnthropic
+	// 1. 当前允许配置已经具备独立适配器边界的 OpenAI、Anthropic 与 Gemini 渠道。
+	return k == KindOpenAI || k == KindAnthropic || k == KindGemini
 }
 
 // Status 表示渠道是否允许进入后续路由候选集。

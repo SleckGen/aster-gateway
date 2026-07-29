@@ -210,6 +210,103 @@ func TestParseChatCompletionRequestNormalizesTools(t *testing.T) {
 	}
 }
 
+// TestParseChatCompletionRequestPreservesGoogleThoughtSignature 验证 Google 兼容扩展按原值规范化。
+func TestParseChatCompletionRequestPreservesGoogleThoughtSignature(t *testing.T) {
+	// body 构造一个携带真实思考签名的完整函数调用闭环。
+	body := []byte(`{
+		"model":"gemini-3-pro",
+		"messages":[
+			{"role":"user","content":"查询天气"},
+			{"role":"assistant","content":null,"tool_calls":[{
+				"id":"call-1",
+				"type":"function",
+				"function":{"name":"weather.lookup","arguments":"{\"city\":\"杭州\"}"},
+				"extra_content":{"google":{"thought_signature":"signed-value"}}
+			}]},
+			{"role":"tool","tool_call_id":"call-1","content":"晴"}
+		],
+		"max_tokens":64
+	}`)
+
+	// 1. 解析结果必须把签名保存在它所属的唯一工具调用上。
+	request, err := ParseChatCompletionRequest(body)
+	if err != nil {
+		t.Fatalf("ParseChatCompletionRequest() error = %v", err)
+	}
+	call := request.Messages[1].ToolCalls[0]
+	if call.ThoughtSignature != "signed-value" {
+		t.Fatalf("ThoughtSignature = %q", call.ThoughtSignature)
+	}
+}
+
+// TestParseChatCompletionRequestRejectsInvalidGoogleThoughtSignature 验证扩展严格拒绝歧义结构。
+func TestParseChatCompletionRequestRejectsInvalidGoogleThoughtSignature(t *testing.T) {
+	// cases 覆盖空值、未知嵌套字段和超限签名。
+	cases := []struct {
+		// name 是子场景名称。
+		name string
+		// extraContent 是直接放入工具调用对象的扩展字段。
+		extraContent string
+	}{
+		{name: "empty", extraContent: `{"google":{"thought_signature":""}}`},
+		{name: "unknown", extraContent: `{"google":{"thought_signature":"ok","other":true}}`},
+		{
+			name: "too large",
+			extraContent: `{"google":{"thought_signature":"` +
+				strings.Repeat("a", maxThoughtSignatureBytes+1) + `"}}`,
+		},
+	}
+	for _, test := range cases {
+		t.Run(test.name, func(t *testing.T) {
+			// body 每次使用完整工具闭环，确保失败只来自扩展结构。
+			body := []byte(`{
+				"model":"gemini-3-pro",
+				"messages":[
+					{"role":"user","content":"x"},
+					{"role":"assistant","content":null,"tool_calls":[{
+						"id":"call-1","type":"function",
+						"function":{"name":"lookup","arguments":"{}"},
+						"extra_content":` + test.extraContent + `
+					}]},
+					{"role":"tool","tool_call_id":"call-1","content":"ok"}
+				],
+				"max_tokens":8
+			}`)
+
+			// 1. 所有歧义或超限扩展都必须返回固定 messages 错误。
+			_, err := ParseChatCompletionRequest(body)
+			var conversionErr *ConversionError
+			if !errors.As(err, &conversionErr) ||
+				conversionErr.Param != "messages" {
+				t.Fatalf("error = %#v", err)
+			}
+		})
+	}
+}
+
+// TestParseChatCompletionRequestAcceptsGeminiImageMediaTypes 验证公共层保留 Gemini 图片格式。
+func TestParseChatCompletionRequestAcceptsGeminiImageMediaTypes(t *testing.T) {
+	// 1. HEIC 与 HEIF 都应规范化为标准 base64 图片来源。
+	for _, mediaType := range []string{"image/heic", "image/heif"} {
+		body := []byte(`{
+			"model":"gemini-3-pro",
+			"messages":[{"role":"user","content":[
+				{"type":"text","text":"描述"},
+				{"type":"image_url","image_url":{"url":"data:` +
+			mediaType + `;base64,aGVsbG8="}}
+			]}],
+			"max_tokens":8
+		}`)
+		request, err := ParseChatCompletionRequest(body)
+		if err != nil {
+			t.Fatalf("%s error = %v", mediaType, err)
+		}
+		if request.Messages[0].Content[1].Image.MediaType != mediaType {
+			t.Fatalf("media type = %q", request.Messages[0].Content[1].Image.MediaType)
+		}
+	}
+}
+
 // TestParseChatCompletionRequestAcceptsImmediateParallelToolResults 验证并行结果可以连续响应最近的工具调用。
 func TestParseChatCompletionRequestAcceptsImmediateParallelToolResults(t *testing.T) {
 	// 1. 两个结果以不同于声明的顺序紧邻 assistant，随后继续普通用户消息。

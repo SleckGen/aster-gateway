@@ -329,6 +329,80 @@ func TestAnthropicModelDiscoveryIsRejectedBeforeUpstream(t *testing.T) {
 	}
 }
 
+// TestGeminiModelDiscoveryIsRejectedBeforeCredentialDecryption 验证 Gemini 渠道保存、解析和模型发现协议守卫。
+func TestGeminiModelDiscoveryIsRejectedBeforeCredentialDecryption(t *testing.T) {
+	// 1. 启动只记录调用次数的 TLS 上游，并准备带 OpenAI 模型发现客户端的管理接口。
+	var calls atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unexpected upstream request", http.StatusInternalServerError)
+	}))
+	t.Cleanup(upstream.Close)
+	openAIClient, err := openaiupstream.NewClient(upstream.Client(), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("openai.NewClient() error = %v", err)
+	}
+	fixture := newAuthFixtureWithOpenAI(t, openAIClient)
+	adminToken := performLogin(t, fixture.handler, "admin@example.com", "administrator-password").AccessToken
+
+	// 2. 通过管理接口创建默认禁用的 Gemini 渠道，并检查公开字段已经规范化。
+	geminiCredential := "test-gemini-model-secret"
+	createBody := fmt.Sprintf(
+		`{"name":"Gemini primary","provider":"gemini","base_url":%q,"credential":%q}`,
+		upstream.URL+"/v1beta/",
+		geminiCredential,
+	)
+	createdRecorder := request(fixture.handler, http.MethodPost, "/api/v1/admin/channels", createBody, adminToken)
+	if createdRecorder.Code != http.StatusCreated {
+		t.Fatalf("create response = %d %s", createdRecorder.Code, createdRecorder.Body.String())
+	}
+	var channel provider.Channel
+	if err := json.NewDecoder(createdRecorder.Body).Decode(&channel); err != nil {
+		t.Fatalf("decode channel: %v", err)
+	}
+	if channel.Provider != provider.KindGemini ||
+		channel.Status != provider.StatusDisabled ||
+		channel.BaseURL != upstream.URL+"/v1beta" {
+		t.Fatalf("created Gemini channel = %+v", channel)
+	}
+
+	// 3. 启用渠道并用 Gemini 协议解析，确认通用渠道服务能够安全还原凭据。
+	statusPath := "/api/v1/admin/channels/" + channel.ID + "/status"
+	if enabled := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"active"}`, adminToken); enabled.Code != http.StatusOK {
+		t.Fatalf("enable response = %d %s", enabled.Code, enabled.Body.String())
+	}
+	resolved, err := fixture.providerChannels.ResolveForKind(context.Background(), channel.ID, provider.KindGemini)
+	if err != nil || resolved.Credential != geminiCredential {
+		t.Fatalf("ResolveForKind(gemini) = %+v, %v", resolved.Channel, err)
+	}
+
+	// 4. OpenAI 专属模型发现必须先检查协议，并返回既有的能力不支持契约。
+	recorder := request(
+		fixture.handler,
+		http.MethodGet,
+		"/api/v1/admin/channels/"+channel.ID+"/models",
+		"",
+		adminToken,
+	)
+	if recorder.Code != http.StatusConflict ||
+		recorder.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(recorder.Body.String(), `"code":"provider_operation_unsupported"`) ||
+		!strings.Contains(recorder.Body.String(), `"message":"provider operation is not supported for this channel"`) {
+		t.Fatalf("unsupported response = %d %s", recorder.Code, recorder.Body.String())
+	}
+
+	// 5. Gemini 凭据不得出现在任何公开响应或日志中，也不得被发送到 OpenAI 模型发现上游。
+	assertProviderCredentialAbsent(
+		t,
+		createdRecorder.Body.String()+recorder.Body.String(),
+		fixture.logs.String(),
+		geminiCredential,
+	)
+	if calls.Load() != 0 {
+		t.Fatalf("OpenAI model discovery calls = %d, want 0", calls.Load())
+	}
+}
+
 // TestOpenAIModelDiscoveryErrorIsSanitized 验证上游认证错误映射和日志脱敏。
 func TestOpenAIModelDiscoveryErrorIsSanitized(t *testing.T) {
 	// Arrange：模拟包含敏感消息但带安全 request ID 的 401 上游。

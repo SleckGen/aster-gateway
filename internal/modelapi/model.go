@@ -72,6 +72,8 @@ type ToolCall struct {
 	Name string
 	// Arguments 是经过严格校验且顶层为对象的原始 JSON。
 	Arguments json.RawMessage
+	// ThoughtSignature 保存 Google OpenAI 兼容扩展中的原始思考签名。
+	ThoughtSignature string
 }
 
 // Message 保存一条不依赖具体上游供应商的聊天消息。
