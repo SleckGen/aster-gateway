@@ -140,6 +140,32 @@ func (s *Service) Resolve(ctx context.Context, id string) (ResolvedChannel, erro
 	return s.resolveCredential(channel)
 }
 
+// ResolveForKind 读取渠道，并在解密前确认渠道协议与当前操作匹配。
+func (s *Service) ResolveForKind(ctx context.Context, id string, expected Kind) (ResolvedChannel, error) {
+	// 1. 非法渠道 ID 保持与普通解析一致的不存在语义。
+	if !validID(id) {
+		return ResolvedChannel{}, ErrChannelNotFound
+	}
+	// 2. 调用方只能声明当前领域已经支持的协议类型。
+	if !expected.Valid() {
+		return ResolvedChannel{}, ErrProviderOperationUnsupported
+	}
+	channel, err := s.store.ProviderChannelByID(ctx, id)
+	if err != nil {
+		return ResolvedChannel{}, fmt.Errorf("load provider channel for operation: %w", err)
+	}
+	// 3. 协议不匹配时在状态检查和凭据解密前停止，防止密钥进入错误适配器。
+	if channel.Provider != expected {
+		return ResolvedChannel{}, ErrProviderOperationUnsupported
+	}
+	// 4. 匹配协议的禁用渠道继续返回既有渠道状态错误。
+	if channel.Status != StatusActive {
+		return ResolvedChannel{}, ErrChannelDisabled
+	}
+	// 5. 只有协议和状态均匹配时才解密当前操作所需凭据。
+	return s.resolveCredential(channel)
+}
+
 // ResolveSoleActive 读取并解密指定服务商唯一的启用渠道。
 func (s *Service) ResolveSoleActive(ctx context.Context, kind Kind) (ResolvedChannel, error) {
 	// 1. 非法服务商类型不能进入仓储查询。
@@ -172,9 +198,9 @@ func normalizeChannel(input CreateInput) (string, Kind, string, Status, error) {
 	if utf8.RuneCountInString(name) == 0 || utf8.RuneCountInString(name) > maxNameRunes {
 		return "", "", "", "", &ValidationError{Message: "name must contain between 1 and 80 characters"}
 	}
-	// 2. 当前版本只接受已经实现领域契约的服务商类型。
+	// 2. 当前版本只接受已经实现独立适配器边界的服务商类型。
 	if !input.Provider.Valid() {
-		return "", "", "", "", &ValidationError{Message: "provider must be openai"}
+		return "", "", "", "", &ValidationError{Message: "provider must be openai or anthropic"}
 	}
 	// 3. 地址必须是无凭据、查询和片段的 HTTPS 根地址。
 	parsed, err := url.Parse(strings.TrimSpace(input.BaseURL))

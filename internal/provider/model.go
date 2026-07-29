@@ -16,12 +16,14 @@ type Kind string
 const (
 	// KindOpenAI 表示 OpenAI 官方 API 协议。
 	KindOpenAI Kind = "openai"
+	// KindAnthropic 表示 Anthropic Messages API 协议。
+	KindAnthropic Kind = "anthropic"
 )
 
 // Valid 判断服务商协议是否受当前版本支持。
 func (k Kind) Valid() bool {
-	// 当前只允许配置 OpenAI 官方渠道。
-	return k == KindOpenAI
+	// 1. 当前允许配置已经具备独立适配器边界的 OpenAI 与 Anthropic 渠道。
+	return k == KindOpenAI || k == KindAnthropic
 }
 
 // Status 表示渠道是否允许进入后续路由候选集。
@@ -97,6 +99,8 @@ var (
 	ErrNoActiveChannel = errors.New("no active provider channel")
 	// ErrAmbiguousActiveChannels 表示多个启用渠道需要由后续路由策略选择。
 	ErrAmbiguousActiveChannels = errors.New("multiple active provider channels")
+	// ErrProviderOperationUnsupported 表示渠道协议不支持调用方要求的操作。
+	ErrProviderOperationUnsupported = errors.New("provider operation is unsupported")
 )
 
 // ValidationError 表示渠道输入不符合领域约束。

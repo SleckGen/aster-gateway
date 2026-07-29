@@ -164,6 +164,62 @@ func TestServiceCredentialLifecycle(t *testing.T) {
 	}
 }
 
+// TestServiceAnthropicChannelLifecycle 验证 Anthropic 渠道可以创建、更新并按协议安全解析。
+func TestServiceAnthropicChannelLifecycle(t *testing.T) {
+	// 1. 创建真实凭据保护器和内存仓储，确保测试覆盖完整加解密边界。
+	protector, err := credential.New([]byte("0123456789abcdef0123456789abcdef"), nil)
+	if err != nil {
+		t.Fatalf("credential.New() error = %v", err)
+	}
+	store := &memoryStore{channels: make(map[string]Channel)}
+	service, err := NewService(store, protector)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+	if !KindOpenAI.Valid() || !KindAnthropic.Valid() || Kind("unknown").Valid() {
+		t.Fatal("provider kind validation does not match supported protocols")
+	}
+
+	// 2. 创建默认禁用的 Anthropic 渠道并确认协议和地址完成规范化。
+	firstCredential := "test-anthropic-secret-first"
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:       " Anthropic primary ",
+		Provider:   KindAnthropic,
+		BaseURL:    "https://api.anthropic.com/v1/",
+		Credential: firstCredential,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if created.Provider != KindAnthropic ||
+		created.Status != StatusDisabled ||
+		created.BaseURL != "https://api.anthropic.com/v1" {
+		t.Fatalf("created Anthropic channel = %+v", created)
+	}
+
+	// 3. 启用渠道后，匹配协议可以取得凭据，错误协议在解密适配器边界前被拒绝。
+	if _, err := service.SetStatus(context.Background(), created.ID, StatusActive); err != nil {
+		t.Fatalf("SetStatus() error = %v", err)
+	}
+	resolved, err := service.ResolveForKind(context.Background(), created.ID, KindAnthropic)
+	if err != nil || resolved.Credential != firstCredential {
+		t.Fatalf("ResolveForKind(anthropic) = %+v, %v", resolved.Channel, err)
+	}
+	if _, err := service.ResolveForKind(context.Background(), created.ID, KindOpenAI); !errors.Is(err, ErrProviderOperationUnsupported) {
+		t.Fatalf("ResolveForKind(openai) error = %v", err)
+	}
+
+	// 4. 凭据轮换继续复用通用渠道更新流程，并返回新的 Anthropic 凭据。
+	secondCredential := "test-anthropic-secret-second"
+	if err := service.RotateCredential(context.Background(), created.ID, secondCredential); err != nil {
+		t.Fatalf("RotateCredential() error = %v", err)
+	}
+	resolved, err = service.ResolveForKind(context.Background(), created.ID, KindAnthropic)
+	if err != nil || resolved.Credential != secondCredential {
+		t.Fatalf("rotated ResolveForKind() = %+v, %v", resolved.Channel, err)
+	}
+}
+
 // TestServiceResolveSoleActiveRejectsMissingAndAmbiguousChannels 验证确定性渠道选择边界。
 func TestServiceResolveSoleActiveRejectsMissingAndAmbiguousChannels(t *testing.T) {
 	// Arrange：创建真实凭据保护器和空内存仓储。
@@ -222,11 +278,19 @@ func TestServiceRejectsInvalidCreateInput(t *testing.T) {
 
 	// Act / Assert：每类无效输入都返回不包含凭据的校验错误。
 	tests := []struct {
-		name   string
+		// name 是当前输入边界子测试名称。
+		name string
+		// mutate 只修改一个待验证字段。
 		mutate func(*CreateInput)
+		// expectedMessage 是需要精确校验的可选公开提示。
+		expectedMessage string
 	}{
 		{name: "empty name", mutate: func(input *CreateInput) { input.Name = " " }},
-		{name: "provider", mutate: func(input *CreateInput) { input.Provider = "unknown" }},
+		{
+			name:            "provider",
+			mutate:          func(input *CreateInput) { input.Provider = "unknown" },
+			expectedMessage: "provider must be openai or anthropic",
+		},
 		{name: "http URL", mutate: func(input *CreateInput) { input.BaseURL = "http://api.openai.com/v1" }},
 		{name: "URL empty hostname", mutate: func(input *CreateInput) { input.BaseURL = "https://:443/v1" }},
 		{name: "URL user info", mutate: func(input *CreateInput) { input.BaseURL = "https://user:pass@api.openai.com/v1" }},
@@ -245,6 +309,9 @@ func TestServiceRejectsInvalidCreateInput(t *testing.T) {
 			var validationErr *ValidationError
 			if !errors.As(err, &validationErr) {
 				t.Fatalf("Create() error = %v", err)
+			}
+			if test.expectedMessage != "" && validationErr.Message != test.expectedMessage {
+				t.Fatalf("validation message = %q, want %q", validationErr.Message, test.expectedMessage)
 			}
 			if strings.Contains(err.Error(), input.Credential) {
 				t.Fatal("validation error exposed credential")

@@ -31,3 +31,20 @@ func TestPublicMasksUnknownError(t *testing.T) {
 		t.Fatalf("Public() = %q, %q", code, message)
 	}
 }
+
+// TestProviderOperationUnsupportedContract 验证不支持的渠道操作使用固定公开契约。
+func TestProviderOperationUnsupportedContract(t *testing.T) {
+	// 1. 构造不包含服务商、渠道或凭据输入值的固定管理操作错误。
+	err := New(
+		http.StatusConflict,
+		CodeProviderOperationUnsupported,
+		"provider operation is not supported for this channel",
+	)
+	// 2. 提取公开字段并确认状态、错误码和提示不会发生隐式改写。
+	status, code, message := Public(err)
+	if status != http.StatusConflict ||
+		code != "provider_operation_unsupported" ||
+		message != "provider operation is not supported for this channel" {
+		t.Fatalf("Public() = %d, %q, %q", status, code, message)
+	}
+}

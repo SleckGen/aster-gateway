@@ -240,6 +240,95 @@ func TestAdminDiscoversOpenAIModels(t *testing.T) {
 	assertProviderCredentialAbsent(t, discovered.Body.String(), fixture.logs.String(), credential)
 }
 
+// TestAnthropicModelDiscoveryIsRejectedBeforeUpstream 验证 Anthropic 渠道不会进入 OpenAI 模型发现客户端。
+func TestAnthropicModelDiscoveryIsRejectedBeforeUpstream(t *testing.T) {
+	// 1. 启动只记录调用次数的 TLS 上游；正确守卫下不会收到任何请求。
+	var calls atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		http.Error(w, "unexpected upstream request", http.StatusInternalServerError)
+	}))
+	t.Cleanup(upstream.Close)
+	openAIClient, err := openaiupstream.NewClient(upstream.Client(), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("openai.NewClient() error = %v", err)
+	}
+	fixture := newAuthFixtureWithOpenAI(t, openAIClient)
+	adminToken := performLogin(t, fixture.handler, "admin@example.com", "administrator-password").AccessToken
+
+	// 2. 通过管理接口创建默认禁用的 Anthropic 渠道。
+	firstCredential := "test-anthropic-model-secret-first"
+	createBody := fmt.Sprintf(
+		`{"name":"Anthropic primary","provider":"anthropic","base_url":%q,"credential":%q}`,
+		upstream.URL+"/v1/",
+		firstCredential,
+	)
+	createdRecorder := request(fixture.handler, http.MethodPost, "/api/v1/admin/channels", createBody, adminToken)
+	if createdRecorder.Code != http.StatusCreated {
+		t.Fatalf("create response = %d %s", createdRecorder.Code, createdRecorder.Body.String())
+	}
+	var channel provider.Channel
+	if err := json.NewDecoder(createdRecorder.Body).Decode(&channel); err != nil {
+		t.Fatalf("decode channel: %v", err)
+	}
+	if channel.Provider != provider.KindAnthropic ||
+		channel.Status != provider.StatusDisabled ||
+		channel.BaseURL != upstream.URL+"/v1" {
+		t.Fatalf("created Anthropic channel = %+v", channel)
+	}
+
+	// 3. 启用渠道并轮换凭据，确认通用更新接口支持 Anthropic 类型。
+	statusPath := "/api/v1/admin/channels/" + channel.ID + "/status"
+	if enabled := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"active"}`, adminToken); enabled.Code != http.StatusOK {
+		t.Fatalf("enable response = %d %s", enabled.Code, enabled.Body.String())
+	}
+	secondCredential := "test-anthropic-model-secret-second"
+	rotatePath := "/api/v1/admin/channels/" + channel.ID + "/credential"
+	rotated := request(
+		fixture.handler,
+		http.MethodPut,
+		rotatePath,
+		fmt.Sprintf(`{"credential":%q}`, secondCredential),
+		adminToken,
+	)
+	if rotated.Code != http.StatusNoContent {
+		t.Fatalf("rotate response = %d %s", rotated.Code, rotated.Body.String())
+	}
+	resolved, err := fixture.providerChannels.ResolveForKind(context.Background(), channel.ID, provider.KindAnthropic)
+	if err != nil || resolved.Credential != secondCredential {
+		t.Fatalf("ResolveForKind() = %+v, %v", resolved.Channel, err)
+	}
+
+	// 4. 对 Anthropic 渠道调用当前模型发现操作。
+	recorder := request(
+		fixture.handler,
+		http.MethodGet,
+		"/api/v1/admin/channels/"+channel.ID+"/models",
+		"",
+		adminToken,
+	)
+
+	// 5. 公开响应必须固定、禁止缓存，并且不能包含任何渠道输入值。
+	if recorder.Code != http.StatusConflict ||
+		recorder.Header().Get("Cache-Control") != "no-store" ||
+		!strings.Contains(recorder.Body.String(), `"code":"provider_operation_unsupported"`) ||
+		!strings.Contains(recorder.Body.String(), `"message":"provider operation is not supported for this channel"`) {
+		t.Fatalf("unsupported response = %d %s", recorder.Code, recorder.Body.String())
+	}
+	assertProviderCredentialAbsent(
+		t,
+		createdRecorder.Body.String()+rotated.Body.String()+recorder.Body.String(),
+		fixture.logs.String(),
+		firstCredential,
+		secondCredential,
+	)
+
+	// 6. 协议守卫必须在 OpenAI 请求之前生效，Anthropic 凭据绝不能离开网关。
+	if calls.Load() != 0 {
+		t.Fatalf("OpenAI model discovery calls = %d, want 0", calls.Load())
+	}
+}
+
 // TestOpenAIModelDiscoveryErrorIsSanitized 验证上游认证错误映射和日志脱敏。
 func TestOpenAIModelDiscoveryErrorIsSanitized(t *testing.T) {
 	// Arrange：模拟包含敏感消息但带安全 request ID 的 401 上游。

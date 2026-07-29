@@ -125,7 +125,7 @@ func registerProviderChannelRoutes(
 				httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
 				return
 			}
-			// models 使用 GET 实时读取启用渠道可访问的官方模型。
+			// models 使用 GET 实时读取启用 OpenAI 渠道可访问的官方模型。
 			if parts[1] == "models" {
 				if r.Method != http.MethodGet {
 					w.Header().Set("Allow", http.MethodGet)
@@ -136,11 +136,13 @@ func registerProviderChannelRoutes(
 					httpx.WriteError(w, errors.New("OpenAI upstream client is unavailable"))
 					return
 				}
-				resolved, err := channelService.Resolve(r.Context(), parts[0])
+				// 1. 在凭据解密前确认渠道使用 OpenAI 协议，阻止其他服务商密钥进入 OpenAI 客户端。
+				resolved, err := channelService.ResolveForKind(r.Context(), parts[0], provider.KindOpenAI)
 				if err != nil {
 					writeProviderChannelError(w, logger, err)
 					return
 				}
+				// 2. 只有协议匹配且启用的渠道才会执行既有 OpenAI 模型发现流程。
 				models, err := openAIClient.ListModels(r.Context(), resolved)
 				if err != nil {
 					writeOpenAIError(w, logger, err)
@@ -212,6 +214,12 @@ func writeProviderChannelError(w http.ResponseWriter, logger *slog.Logger, err e
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeChannelNotFound, "provider channel not found"))
 	case errors.Is(err, provider.ErrChannelDisabled):
 		httpx.WriteError(w, apierror.New(http.StatusConflict, apierror.CodeChannelDisabled, "provider channel is disabled"))
+	case errors.Is(err, provider.ErrProviderOperationUnsupported):
+		httpx.WriteError(w, apierror.New(
+			http.StatusConflict,
+			apierror.CodeProviderOperationUnsupported,
+			"provider operation is not supported for this channel",
+		))
 	case errors.Is(err, provider.ErrNameConflict):
 		httpx.WriteError(w, apierror.New(http.StatusConflict, apierror.CodeChannelNameConflict, "provider channel name already exists"))
 	case errors.As(err, &validationErr):

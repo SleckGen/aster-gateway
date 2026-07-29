@@ -34,6 +34,8 @@ const (
 	CodeProviderAuthenticationFailed = "provider_authentication_failed"
 	// CodeProviderInvalidResponse 表示上游响应不符合协议契约。
 	CodeProviderInvalidResponse = "provider_invalid_response"
+	// CodeProviderOperationUnsupported 表示渠道协议不支持当前管理操作。
+	CodeProviderOperationUnsupported = "provider_operation_unsupported"
 	// CodeProviderRateLimited 表示上游模型发现受到限流。
 	CodeProviderRateLimited = "provider_rate_limited"
 	// CodeProviderTimeout 表示上游调用超过请求时限。
