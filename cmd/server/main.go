@@ -19,7 +19,10 @@ import (
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/logging"
 	"aster-gateway/internal/provider"
+	"aster-gateway/internal/routing"
 	"aster-gateway/internal/storage/sqlstore"
+	anthropicupstream "aster-gateway/internal/upstream/anthropic"
+	geminiupstream "aster-gateway/internal/upstream/gemini"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
@@ -47,6 +50,179 @@ func main() {
 		logger.Error("server stopped", "error", err)
 		os.Exit(1)
 	}
+}
+
+// modelRoutingDependencies 保存公共模型路由和管理模型发现共用的启动依赖。
+type modelRoutingDependencies struct {
+	// OpenAI 为管理接口提供 OpenAI 官方模型发现客户端。
+	OpenAI *openaiupstream.Client
+	// Router 为公共聊天与 Responses 接口提供多渠道编排能力。
+	Router *routing.Service
+}
+
+// newModelRoutingDependencies 构造三种协议客户端、适配器、选择器、熔断器和路由服务。
+func newModelRoutingDependencies(
+	cfg config.Config,
+	channels routing.ChannelResolver,
+) (modelRoutingDependencies, error) {
+	// 1. 每个协议使用固定公开 User-Agent，且不包含渠道名称或凭据。
+	userAgent := "aster-gateway/" + cfg.App.Version
+
+	// 2. OpenAI 客户端分别持有普通和流式传输，并继续服务管理模型发现。
+	openAIClient, err := openaiupstream.NewClientWithOptions(
+		openaiupstream.ClientOptions{
+			HTTPClient: openaiupstream.NewHTTPClient(
+				cfg.Upstream.RequestTimeout,
+			),
+			StreamHTTPClient: openaiupstream.NewStreamingHTTPClient(
+				cfg.Upstream.RequestTimeout,
+			),
+			UserAgent:         userAgent,
+			StreamOpenTimeout: cfg.Upstream.RequestTimeout,
+			StreamIdleTimeout: cfg.Upstream.StreamIdleTimeout,
+			StreamMaxDuration: cfg.Upstream.StreamMaxDuration,
+		},
+	)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize OpenAI upstream client: %w",
+			err,
+		)
+	}
+
+	// 3. Anthropic 普通与流式客户端独立持有传输时限，避免长流继承总请求超时。
+	anthropicClient, err := anthropicupstream.NewClient(
+		anthropicupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+		userAgent,
+	)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize Anthropic upstream client: %w",
+			err,
+		)
+	}
+	anthropicStreamingClient, err := anthropicupstream.NewStreamingClientWithOptions(
+		anthropicupstream.StreamingClientOptions{
+			HTTPClient: anthropicupstream.NewStreamingHTTPClient(
+				cfg.Upstream.RequestTimeout,
+			),
+			UserAgent:   userAgent,
+			OpenTimeout: cfg.Upstream.RequestTimeout,
+			IdleTimeout: cfg.Upstream.StreamIdleTimeout,
+			MaxDuration: cfg.Upstream.StreamMaxDuration,
+		},
+	)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize Anthropic streaming client: %w",
+			err,
+		)
+	}
+
+	// 4. Gemini 使用与 Anthropic 相同的生命周期边界，但保留独立认证和转换实现。
+	geminiClient, err := geminiupstream.NewClient(
+		geminiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+		userAgent,
+	)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize Gemini upstream client: %w",
+			err,
+		)
+	}
+	geminiStreamingClient, err := geminiupstream.NewStreamingClientWithOptions(
+		geminiupstream.StreamingClientOptions{
+			HTTPClient: geminiupstream.NewStreamingHTTPClient(
+				cfg.Upstream.RequestTimeout,
+			),
+			UserAgent:   userAgent,
+			OpenTimeout: cfg.Upstream.RequestTimeout,
+			IdleTimeout: cfg.Upstream.StreamIdleTimeout,
+			MaxDuration: cfg.Upstream.StreamMaxDuration,
+		},
+	)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize Gemini streaming client: %w",
+			err,
+		)
+	}
+
+	// 5. 薄适配器把三种原生协议统一为路由服务需要的调用边界。
+	openAIAdapter, err := routing.NewOpenAIAdapter(openAIClient)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize OpenAI routing adapter: %w",
+			err,
+		)
+	}
+	anthropicAdapter, err := routing.NewAnthropicAdapter(
+		anthropicClient,
+		anthropicStreamingClient,
+	)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize Anthropic routing adapter: %w",
+			err,
+		)
+	}
+	geminiAdapter, err := routing.NewGeminiAdapter(
+		geminiClient,
+		geminiStreamingClient,
+	)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize Gemini routing adapter: %w",
+			err,
+		)
+	}
+	responseAdapter, err := routing.NewOpenAIResponseAdapter(openAIClient)
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize Responses routing adapter: %w",
+			err,
+		)
+	}
+
+	// 6. 生产选择器使用密码学随机票据完成同优先级渠道的加权不放回排序。
+	selector, err := routing.NewSelector(routing.NewCryptoTicketSource())
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize routing selector: %w",
+			err,
+		)
+	}
+	circuit, err := routing.NewCircuitBreaker(routing.CircuitOptions{
+		FailureThreshold:  cfg.Routing.FailureThreshold,
+		OpenDuration:      cfg.Routing.OpenDuration,
+		RateLimitDuration: cfg.Routing.RateLimitDuration,
+	})
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize routing circuit breaker: %w",
+			err,
+		)
+	}
+
+	// 7. 路由服务集中应用候选读取、尝试次数、总预算、熔断和故障转移。
+	router, err := routing.NewService(routing.ServiceOptions{
+		Channels:     channels,
+		Selector:     selector,
+		Circuit:      circuit,
+		OpenAI:       openAIAdapter,
+		Anthropic:    anthropicAdapter,
+		Gemini:       geminiAdapter,
+		Responses:    responseAdapter,
+		MaxAttempts:  cfg.Routing.MaxAttempts,
+		TotalTimeout: cfg.Routing.TotalTimeout,
+	})
+	if err != nil {
+		return modelRoutingDependencies{}, fmt.Errorf(
+			"initialize model routing service: %w",
+			err,
+		)
+	}
+	return modelRoutingDependencies{OpenAI: openAIClient, Router: router}, nil
 }
 
 // run 按依赖顺序组装数据库、身份、令牌、渠道和 HTTP 服务，并执行优雅关闭。
@@ -123,19 +299,10 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize provider channel service: %w", err)
 	}
-	// 8. 为短请求和长流分别创建拒绝重定向的 OpenAI 官方客户端。
-	openAIClient, err := openaiupstream.NewClientWithOptions(openaiupstream.ClientOptions{
-		HTTPClient: openaiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
-		StreamHTTPClient: openaiupstream.NewStreamingHTTPClient(
-			cfg.Upstream.RequestTimeout,
-		),
-		UserAgent:         "aster-gateway/" + cfg.App.Version,
-		StreamOpenTimeout: cfg.Upstream.RequestTimeout,
-		StreamIdleTimeout: cfg.Upstream.StreamIdleTimeout,
-		StreamMaxDuration: cfg.Upstream.StreamMaxDuration,
-	})
+	// 8. 构造三协议客户端及共享的多渠道路由、熔断和故障转移服务。
+	modelRouting, err := newModelRoutingDependencies(cfg, providerChannelService)
 	if err != nil {
-		return fmt.Errorf("initialize OpenAI upstream client: %w", err)
+		return err
 	}
 
 	// 9. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
@@ -146,7 +313,8 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		Identity:         identityService,
 		APITokens:        apiTokenService,
 		ProviderChannels: providerChannelService,
-		OpenAI:           openAIClient,
+		OpenAI:           modelRouting.OpenAI,
+		Router:           modelRouting.Router,
 		WriteTimeout:     cfg.HTTP.WriteTimeout,
 	})
 	server := newHTTPServer(cfg.HTTP, handler)

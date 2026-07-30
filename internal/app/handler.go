@@ -13,6 +13,7 @@ import (
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/provider"
+	"aster-gateway/internal/routing"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
@@ -44,8 +45,10 @@ type Dependencies struct {
 	APITokens *apitoken.Service
 	// ProviderChannels 提供上游服务商渠道管理能力。
 	ProviderChannels *provider.Service
-	// OpenAI 提供官方 OpenAI 模型发现、Chat Completions 和 Responses 能力。
+	// OpenAI 仅提供管理接口使用的 OpenAI 官方模型发现能力。
 	OpenAI *openaiupstream.Client
+	// Router 提供公共模型接口的多服务商选路、熔断和故障转移能力。
+	Router *routing.Service
 	// WriteTimeout 限制每次实际响应写入客户端占用连接的时间。
 	WriteTimeout time.Duration
 }
@@ -107,16 +110,14 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		mux,
 		logger,
 		dependencies.APITokens,
-		dependencies.ProviderChannels,
-		dependencies.OpenAI,
+		dependencies.Router,
 		dependencies.WriteTimeout,
 	)
 	registerResponseRoutes(
 		mux,
 		logger,
 		dependencies.APITokens,
-		dependencies.ProviderChannels,
-		dependencies.OpenAI,
+		dependencies.Router,
 		dependencies.WriteTimeout,
 	)
 	// 5. 最后注册兜底 404，确保管理接口错误契约统一。

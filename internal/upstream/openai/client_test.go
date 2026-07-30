@@ -3,6 +3,7 @@ package openai
 import (
 	"context"
 	"errors"
+	"io"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -34,6 +35,34 @@ func (failingReadCloser) Read([]byte) (int, error) {
 // Close 模拟成功关闭响应正文。
 func (failingReadCloser) Close() error {
 	// 测试读取器没有需要释放的资源。
+	return nil
+}
+
+// cancelingSuccessReadCloser 在返回完整测试正文时同步取消父上下文。
+type cancelingSuccessReadCloser struct {
+	// cancel 终止当前测试请求上下文。
+	cancel context.CancelFunc
+	// body 是一次性返回的完整成功响应。
+	body []byte
+	// read 表示正文是否已经交付。
+	read bool
+}
+
+// Read 返回一次完整正文并触发父上下文取消。
+func (r *cancelingSuccessReadCloser) Read(destination []byte) (int, error) {
+	// 1. 正文已经交付后报告标准 EOF。
+	if r.read {
+		return 0, io.EOF
+	}
+	// 2. 在成功读取边界取消父上下文，验证取消优先于后续 JSON 处理。
+	r.read = true
+	r.cancel()
+	return copy(destination, r.body), nil
+}
+
+// Close 模拟成功关闭已经取消的响应正文。
+func (*cancelingSuccessReadCloser) Close() error {
+	// 测试正文没有额外资源需要释放。
 	return nil
 }
 
@@ -110,6 +139,8 @@ func TestListModelsClassifiesUpstreamErrorsWithoutLeakingBody(t *testing.T) {
 		{status: http.StatusUnauthorized, kind: ErrAuthentication},
 		{status: http.StatusForbidden, kind: ErrAuthentication},
 		{status: http.StatusTooManyRequests, kind: ErrRateLimited},
+		{status: http.StatusRequestTimeout, kind: ErrTimeout},
+		{status: http.StatusGatewayTimeout, kind: ErrTimeout},
 		{status: http.StatusInternalServerError, kind: ErrUnavailable},
 		{status: http.StatusBadRequest, kind: ErrInvalidResponse},
 	}
@@ -144,6 +175,79 @@ func TestListModelsClassifiesUpstreamErrorsWithoutLeakingBody(t *testing.T) {
 				upstreamErr.Type != "invalid_request_error" ||
 				upstreamErr.Code != "invalid_api_key" {
 				t.Fatalf("safe diagnostics = %+v", upstreamErr)
+			}
+		})
+	}
+}
+
+// TestListModelsPreservesParentCancellation 验证发送和成功正文阶段不会把调用方取消误报为渠道故障。
+func TestListModelsPreservesParentCancellation(t *testing.T) {
+	// tests 分别覆盖 Do 返回错误、Do 返回响应和成功正文读取三个取消边界。
+	tests := []struct {
+		// name 是子测试名称。
+		name string
+		// do 构造会主动取消父上下文的测试响应。
+		do func(context.CancelFunc) doerFunc
+	}{
+		{
+			name: "during request execution",
+			do: func(cancel context.CancelFunc) doerFunc {
+				return func(*http.Request) (*http.Response, error) {
+					cancel()
+					return nil, errors.New("test transport failure after cancellation")
+				}
+			},
+		},
+		{
+			name: "after response headers",
+			do: func(cancel context.CancelFunc) doerFunc {
+				return func(*http.Request) (*http.Response, error) {
+					cancel()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body: io.NopCloser(strings.NewReader(
+							`{"object":"list","data":[]}`,
+						)),
+					}, nil
+				}
+			},
+		},
+		{
+			name: "during successful body read",
+			do: func(cancel context.CancelFunc) doerFunc {
+				return func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header:     make(http.Header),
+						Body: &cancelingSuccessReadCloser{
+							cancel: cancel,
+							body:   []byte(`{"object":"list","data":[]}`),
+						},
+					}, nil
+				}
+			},
+		},
+	}
+
+	// 逐个边界调用真实模型发现入口并匹配原始取消语义。
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			client, err := NewClient(test.do(cancel), "aster-gateway/test")
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			_, err = client.ListModels(
+				ctx,
+				resolvedChannel(
+					"https://api.openai.example/v1",
+					"test-openai-api-key",
+				),
+			)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf("ListModels() error = %v, want context.Canceled", err)
 			}
 		})
 	}

@@ -78,6 +78,25 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 	}
 }
 
+// NewStreamingHTTPClient 创建只限制连接和响应头阶段且拒绝重定向的流式客户端。
+func NewStreamingHTTPClient(stageTimeout time.Duration) *http.Client {
+	// 1. 克隆标准传输，保留代理、连接池、TLS 和 HTTP/2 的安全默认行为。
+	transport := http.DefaultTransport.(*http.Transport).Clone()
+	// 2. 分别限制新连接、TLS 握手和响应头等待，不设置会截断正文流的客户端总时限。
+	transport.DialContext = (&net.Dialer{
+		Timeout:   stageTimeout,
+		KeepAlive: 30 * time.Second,
+	}).DialContext
+	transport.TLSHandshakeTimeout = stageTimeout
+	transport.ResponseHeaderTimeout = stageTimeout
+	return &http.Client{
+		Transport: transport,
+		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
+			return http.ErrUseLastResponse
+		},
+	}
+}
+
 // NewClient 使用默认时钟创建强制拒绝重定向的 Gemini 非流式客户端。
 func NewClient(httpClient *http.Client, userAgent string) (*Client, error) {
 	// 1. 简化构造器委托完整选项构造器，避免两套校验规则。

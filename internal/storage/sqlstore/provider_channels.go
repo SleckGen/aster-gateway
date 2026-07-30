@@ -19,6 +19,8 @@ const providerChannelColumns = `
 	base_url,
 	encrypted_credential,
 	status,
+	priority,
+	weight,
 	created_at,
 	updated_at
 `
@@ -28,9 +30,10 @@ func (s *Store) CreateProviderChannel(ctx context.Context, channel provider.Chan
 	// 1. 数据库只接收认证密文，不存在明文凭据参数。
 	_, err := s.db.ExecContext(ctx, `
 		INSERT INTO provider_channels (
-			id, name, name_key, provider, base_url, encrypted_credential, status
+			id, name, name_key, provider, base_url, encrypted_credential,
+			status, priority, weight
 		)
-		VALUES (?, ?, ?, ?, ?, ?, ?)
+		VALUES (?, ?, ?, ?, ?, ?, ?, ?, ?)
 	`,
 		channel.ID,
 		channel.Name,
@@ -39,6 +42,8 @@ func (s *Store) CreateProviderChannel(ctx context.Context, channel provider.Chan
 		channel.BaseURL,
 		channel.EncryptedCredential,
 		channel.Status,
+		channel.Priority,
+		channel.Weight,
 	)
 	if err != nil {
 		// 2. 把大小写不敏感的名称冲突转换为稳定领域错误。
@@ -130,6 +135,48 @@ func (s *Store) SoleActiveProviderChannel(ctx context.Context, kind provider.Kin
 	}
 }
 
+// ListActiveRouteCandidates 返回指定服务商全部启用渠道的轻量路由元数据。
+func (s *Store) ListActiveRouteCandidates(
+	ctx context.Context,
+	kind provider.Kind,
+) ([]provider.RouteCandidate, error) {
+	// 1. 查询只选择路由所需的非敏感字段，不读取地址或认证密文。
+	rows, err := s.db.QueryContext(ctx, `
+		SELECT id, provider, priority, weight
+		FROM provider_channels
+		WHERE status = ? AND provider = ?
+		ORDER BY priority ASC, id ASC
+	`, provider.StatusActive, kind)
+	if err != nil {
+		return nil, fmt.Errorf("query active provider route candidates: %w", err)
+	}
+	defer rows.Close()
+
+	// 2. 空结果使用非空切片，便于调用方稳定区分查询成功与失败。
+	candidates := make([]provider.RouteCandidate, 0)
+	for rows.Next() {
+		// candidate 只接收公开标识、协议和路由数值。
+		var candidate provider.RouteCandidate
+		if err := rows.Scan(
+			&candidate.ID,
+			&candidate.Provider,
+			&candidate.Priority,
+			&candidate.Weight,
+		); err != nil {
+			return nil, fmt.Errorf("scan provider route candidate: %w", err)
+		}
+		// 3. 非法持久化值必须使整个查询失败，不能静默改变路由集合。
+		if !candidate.ValidFor(kind) {
+			return nil, errors.New("stored provider route candidate is invalid")
+		}
+		candidates = append(candidates, candidate)
+	}
+	if err := rows.Err(); err != nil {
+		return nil, fmt.Errorf("iterate provider route candidates: %w", err)
+	}
+	return candidates, nil
+}
+
 // UpdateProviderChannelStatus 更新渠道状态和修改时间。
 func (s *Store) UpdateProviderChannelStatus(ctx context.Context, id string, status provider.Status) (provider.Channel, error) {
 	// 1. 单条参数化语句完成状态更新。
@@ -174,6 +221,34 @@ func (s *Store) UpdateProviderChannelCredential(ctx context.Context, id, encrypt
 	return nil
 }
 
+// UpdateProviderChannelRouting 原子更新渠道优先级、相对权重和修改时间。
+func (s *Store) UpdateProviderChannelRouting(
+	ctx context.Context,
+	id string,
+	priority int,
+	weight int,
+) (provider.Channel, error) {
+	// 1. 单条参数化语句确保两个路由字段不会出现部分更新。
+	result, err := s.db.ExecContext(ctx, `
+		UPDATE provider_channels
+		SET priority = ?, weight = ?, updated_at = CURRENT_TIMESTAMP
+		WHERE id = ?
+	`, priority, weight, id)
+	if err != nil {
+		return provider.Channel{}, fmt.Errorf("update provider channel routing: %w", err)
+	}
+	// 2. 根据受影响行数把不存在渠道转换为稳定领域错误。
+	affected, err := result.RowsAffected()
+	if err != nil {
+		return provider.Channel{}, fmt.Errorf("read updated provider channel routing count: %w", err)
+	}
+	if affected == 0 {
+		return provider.Channel{}, provider.ErrChannelNotFound
+	}
+	// 3. 重新读取数据库中的完整公开实体作为更新结果。
+	return s.ProviderChannelByID(ctx, id)
+}
+
 // scanProviderChannel 按固定字段顺序扫描渠道并设置公开凭据状态。
 func scanProviderChannel(source scanner) (provider.Channel, error) {
 	// channel 接收数据库中的完整持久化实体。
@@ -185,6 +260,8 @@ func scanProviderChannel(source scanner) (provider.Channel, error) {
 		&channel.BaseURL,
 		&channel.EncryptedCredential,
 		&channel.Status,
+		&channel.Priority,
+		&channel.Weight,
 		&channel.CreatedAt,
 		&channel.UpdatedAt,
 	); err != nil {

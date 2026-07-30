@@ -83,14 +83,32 @@ var migrations = []migration{
 		name:    "add_provider_channel_name_key",
 		apply:   migrateProviderChannelNameKey,
 	},
+	{
+		version: 6,
+		name:    "add_provider_channel_routing",
+		apply:   migrateProviderChannelRouting,
+	},
 }
 
-// createMigrationsTable 创建用于记录已应用版本的元数据表。
-const createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (
-	version INTEGER PRIMARY KEY,
-	name TEXT NOT NULL,
-	applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
-)`
+const (
+	// createMigrationsTable 创建用于记录已应用版本的元数据表。
+	createMigrationsTable = `CREATE TABLE IF NOT EXISTS schema_migrations (
+		version INTEGER PRIMARY KEY,
+		name TEXT NOT NULL,
+		applied_at TIMESTAMP NOT NULL DEFAULT CURRENT_TIMESTAMP
+	)`
+	// legacyProviderChannelColumnsV4 冻结第 4 版渠道表的精确列顺序。
+	legacyProviderChannelColumnsV4 = `
+		id,
+		name,
+		provider,
+		base_url,
+		encrypted_credential,
+		status,
+		created_at,
+		updated_at
+	`
+)
 
 // migrateProviderChannelNameKey 用 Go Unicode 折叠键重建渠道表并保持迁移原子性。
 func migrateProviderChannelNameKey(ctx context.Context, tx *sql.Tx) error {
@@ -110,14 +128,14 @@ func migrateProviderChannelNameKey(ctx context.Context, tx *sql.Tx) error {
 	}
 
 	// 2. 先把旧数据完整读入内存，避免在活动结果集上同时重建同一数据库结构。
-	rows, err := tx.QueryContext(ctx, "SELECT "+providerChannelColumns+" FROM provider_channels ORDER BY id")
+	rows, err := tx.QueryContext(ctx, "SELECT "+legacyProviderChannelColumnsV4+" FROM provider_channels ORDER BY id")
 	if err != nil {
 		return fmt.Errorf("read provider channels for name-key migration: %w", err)
 	}
 	// channels 保存等待写入新表的旧渠道实体，凭据始终保持密文形态。
 	channels := make([]provider.Channel, 0)
 	for rows.Next() {
-		channel, err := scanProviderChannel(rows)
+		channel, err := scanLegacyProviderChannelV4(rows)
 		if err != nil {
 			_ = rows.Close()
 			return fmt.Errorf("scan provider channel for name-key migration: %w", err)
@@ -160,6 +178,54 @@ func migrateProviderChannelNameKey(ctx context.Context, tx *sql.Tx) error {
 	}
 	if _, err := tx.ExecContext(ctx, "ALTER TABLE provider_channels_v5 RENAME TO provider_channels"); err != nil {
 		return fmt.Errorf("activate provider channel name-key table: %w", err)
+	}
+	return nil
+}
+
+// scanLegacyProviderChannelV4 只扫描第 4 版表的八个历史字段。
+func scanLegacyProviderChannelV4(source scanner) (provider.Channel, error) {
+	// 该扫描器不得依赖最新渠道列，确保历史迁移不会随领域实体演进而失效。
+	var channel provider.Channel
+	if err := source.Scan(
+		&channel.ID,
+		&channel.Name,
+		&channel.Provider,
+		&channel.BaseURL,
+		&channel.EncryptedCredential,
+		&channel.Status,
+		&channel.CreatedAt,
+		&channel.UpdatedAt,
+	); err != nil {
+		return provider.Channel{}, fmt.Errorf("scan legacy provider channel: %w", err)
+	}
+	return channel, nil
+}
+
+// migrateProviderChannelRouting 为既有渠道补充优先级、权重和启用候选索引。
+func migrateProviderChannelRouting(ctx context.Context, tx *sql.Tx) error {
+	// 1. 默认优先级保证既有渠道升级后处于相同路由层级。
+	if _, err := tx.ExecContext(ctx, `
+		ALTER TABLE provider_channels
+		ADD COLUMN priority INTEGER NOT NULL DEFAULT 100
+		CHECK (typeof(priority) = 'integer' AND priority BETWEEN 0 AND 1000)
+	`); err != nil {
+		return fmt.Errorf("add provider channel priority: %w", err)
+	}
+	// 2. 默认权重保持既有渠道之间的等权行为，并拒绝零权重停用语义。
+	if _, err := tx.ExecContext(ctx, `
+		ALTER TABLE provider_channels
+		ADD COLUMN weight INTEGER NOT NULL DEFAULT 100
+		CHECK (typeof(weight) = 'integer' AND weight BETWEEN 1 AND 1000)
+	`); err != nil {
+		return fmt.Errorf("add provider channel weight: %w", err)
+	}
+	// 3. 部分索引覆盖按服务商、优先级和 ID 读取启用候选的稳定查询。
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX provider_channels_active_routing_idx
+		ON provider_channels(provider, priority, id)
+		WHERE status = 'active'
+	`); err != nil {
+		return fmt.Errorf("create active provider channel routing index: %w", err)
 	}
 	return nil
 }

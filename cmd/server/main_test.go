@@ -12,7 +12,30 @@ import (
 	"time"
 
 	"aster-gateway/internal/config"
+	"aster-gateway/internal/provider"
 )
+
+// modelRoutingResolverStub 为启动装配测试提供不访问数据库的渠道解析边界。
+type modelRoutingResolverStub struct{}
+
+// RouteCandidates 返回空候选集合，启动装配不会主动读取该值。
+func (modelRoutingResolverStub) RouteCandidates(
+	context.Context,
+	provider.Kind,
+) ([]provider.RouteCandidate, error) {
+	// 1. 构造路由服务不应产生任何渠道读取副作用。
+	return []provider.RouteCandidate{}, nil
+}
+
+// ResolveForKind 返回空解析结果，启动装配不会主动调用该方法。
+func (modelRoutingResolverStub) ResolveForKind(
+	context.Context,
+	string,
+	provider.Kind,
+) (provider.ResolvedChannel, error) {
+	// 1. 该方法仅用于满足生产路由依赖接口。
+	return provider.ResolvedChannel{}, nil
+}
 
 // TestRunRejectsPersistenceInitializationFailure 验证数据库初始化失败会阻止服务启动。
 func TestRunRejectsPersistenceInitializationFailure(t *testing.T) {
@@ -29,6 +52,26 @@ func TestRunRejectsPersistenceInitializationFailure(t *testing.T) {
 	// Assert：错误必须保留持久化初始化阶段上下文。
 	if err == nil || !strings.Contains(err.Error(), "initialize persistence") {
 		t.Fatalf("run() error = %v", err)
+	}
+}
+
+// TestNewModelRoutingDependenciesBuildsAllProtocols 验证启动层可以一次构造完整三协议路由。
+func TestNewModelRoutingDependenciesBuildsAllProtocols(t *testing.T) {
+	// 1. 使用经过默认校验的配置和无副作用渠道解析器。
+	cfg, err := config.Load(nil)
+	if err != nil {
+		t.Fatalf("config.Load() error = %v", err)
+	}
+
+	// 2. 构造生产使用的普通、流式客户端及路由依赖。
+	dependencies, err := newModelRoutingDependencies(cfg, modelRoutingResolverStub{})
+
+	// 3. 管理模型发现客户端和公共路由服务都必须完整可用。
+	if err != nil {
+		t.Fatalf("newModelRoutingDependencies() error = %v", err)
+	}
+	if dependencies.OpenAI == nil || dependencies.Router == nil {
+		t.Fatalf("model routing dependencies = %+v", dependencies)
 	}
 }
 

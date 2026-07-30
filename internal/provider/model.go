@@ -45,6 +45,22 @@ func (s Status) Valid() bool {
 	return s == StatusActive || s == StatusDisabled
 }
 
+// 渠道路由字段的默认值和有效范围。
+const (
+	// defaultRoutingPriority 是创建渠道时使用的默认优先级。
+	defaultRoutingPriority = 100
+	// minRoutingPriority 是渠道优先级允许的最小值。
+	minRoutingPriority = 0
+	// maxRoutingPriority 是渠道优先级允许的最大值。
+	maxRoutingPriority = 1000
+	// defaultRoutingWeight 是创建渠道时使用的默认相对权重。
+	defaultRoutingWeight = 100
+	// minRoutingWeight 是渠道相对权重允许的最小值。
+	minRoutingWeight = 1
+	// maxRoutingWeight 是渠道相对权重允许的最大值。
+	maxRoutingWeight = 1000
+)
+
 // Channel 是上游服务商连接配置的持久化和公开实体。
 type Channel struct {
 	// ID 是渠道的 128 位随机公开标识。
@@ -59,12 +75,37 @@ type Channel struct {
 	EncryptedCredential string `json:"-"`
 	// Status 表示渠道是否允许被后续调用。
 	Status Status `json:"status"`
+	// Priority 是渠道在同一服务商内的路由优先级，数值越小越优先。
+	Priority int `json:"priority"`
+	// Weight 是渠道在同一优先级内的相对路由权重。
+	Weight int `json:"weight"`
 	// CredentialConfigured 只公开渠道是否已经配置凭据。
 	CredentialConfigured bool `json:"credential_configured"`
 	// CreatedAt 是渠道创建时间。
 	CreatedAt time.Time `json:"created_at"`
 	// UpdatedAt 是渠道最近修改时间。
 	UpdatedAt time.Time `json:"updated_at"`
+}
+
+// RouteCandidate 是路由选择前读取的非敏感启用渠道元数据。
+type RouteCandidate struct {
+	// ID 是后续按需解析单个渠道时使用的公开标识。
+	ID string
+	// Provider 是候选适用的服务商协议。
+	Provider Kind
+	// Priority 是候选的路由优先级，数值越小越优先。
+	Priority int
+	// Weight 是候选在同一优先级内的相对权重。
+	Weight int
+}
+
+// ValidFor 判断候选是否完整匹配指定服务商和路由字段约束。
+func (c RouteCandidate) ValidFor(kind Kind) bool {
+	// 候选来自持久化边界，所有枚举、标识和数值都必须同时有效。
+	return kind.Valid() &&
+		c.Provider == kind &&
+		validID(c.ID) &&
+		validRouting(c.Priority, c.Weight)
 }
 
 // ResolvedChannel 是只允许在内部适配器边界使用的可调用渠道。
@@ -87,6 +128,10 @@ type CreateInput struct {
 	Credential string
 	// Status 是初始启停状态；空值表示禁用。
 	Status Status
+	// Priority 是可选路由优先级；省略时使用默认值。
+	Priority *int
+	// Weight 是可选相对路由权重；省略时使用默认值。
+	Weight *int
 }
 
 // 渠道领域错误用于服务层、仓储层和 HTTP 层稳定匹配。
@@ -103,6 +148,8 @@ var (
 	ErrAmbiguousActiveChannels = errors.New("multiple active provider channels")
 	// ErrProviderOperationUnsupported 表示渠道协议不支持调用方要求的操作。
 	ErrProviderOperationUnsupported = errors.New("provider operation is unsupported")
+	// ErrCredentialUnavailable 表示渠道凭据无法安全解密为当前请求可用的明文。
+	ErrCredentialUnavailable = errors.New("provider credential is unavailable")
 )
 
 // ValidationError 表示渠道输入不符合领域约束。
@@ -135,10 +182,14 @@ type Store interface {
 	ProviderChannelByID(context.Context, string) (Channel, error)
 	// SoleActiveProviderChannel 返回指定服务商唯一的启用渠道。
 	SoleActiveProviderChannel(context.Context, Kind) (Channel, error)
+	// ListActiveRouteCandidates 返回指定服务商全部启用渠道的非敏感路由元数据。
+	ListActiveRouteCandidates(context.Context, Kind) ([]RouteCandidate, error)
 	// UpdateProviderChannelStatus 更新渠道启停状态。
 	UpdateProviderChannelStatus(context.Context, string, Status) (Channel, error)
 	// UpdateProviderChannelCredential 原子替换渠道认证密文。
 	UpdateProviderChannelCredential(context.Context, string, string) error
+	// UpdateProviderChannelRouting 原子更新渠道优先级和相对权重。
+	UpdateProviderChannelRouting(context.Context, string, int, int) (Channel, error)
 }
 
 // NameKey 把渠道名称转换为稳定的 Unicode 简单大小写折叠键。

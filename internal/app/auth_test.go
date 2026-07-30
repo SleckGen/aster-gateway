@@ -16,6 +16,7 @@ import (
 	"aster-gateway/internal/credential"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/provider"
+	"aster-gateway/internal/routing"
 	"aster-gateway/internal/storage/sqlstore"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 	"golang.org/x/crypto/bcrypt"
@@ -38,6 +39,44 @@ type authFixture struct {
 	// operator 是测试操作员。
 	operator identity.User
 }
+
+// testRoutingTicketSource 为应用集成测试提供始终选择当前优先级首项的确定性票据。
+type testRoutingTicketSource struct{}
+
+// Uint64n 返回合法范围内的首张票据。
+func (testRoutingTicketSource) Uint64n(upper uint64) (uint64, error) {
+	// 1. 测试构造器只会传入经过校验的非零总权重。
+	if upper == 0 {
+		return 0, fmt.Errorf("test routing ticket upper bound is zero")
+	}
+	return 0, nil
+}
+
+// unavailableTestChatAdapter 为 OpenAI 专属夹具占位未配置的其他服务商。
+type unavailableTestChatAdapter struct{}
+
+// Complete 对未配置服务商返回固定不可用错误。
+func (unavailableTestChatAdapter) Complete(
+	context.Context,
+	provider.ResolvedChannel,
+	routing.ChatRequest,
+) ([]byte, error) {
+	// 1. OpenAI 专属夹具不应向其他服务商发起任何网络请求。
+	return nil, &routing.Error{Kind: routing.ErrUnavailable}
+}
+
+// OpenStream 对未配置服务商返回固定不可用错误。
+func (unavailableTestChatAdapter) OpenStream(
+	context.Context,
+	provider.ResolvedChannel,
+	routing.ChatRequest,
+) (routing.UpstreamStream, error) {
+	// 1. OpenAI 专属夹具不创建其他协议的测试流。
+	return nil, &routing.Error{Kind: routing.ErrUnavailable}
+}
+
+// testRouterFactory 在真实渠道服务建立后创建当前测试需要的路由服务。
+type testRouterFactory func(*provider.Service) *routing.Service
 
 // newAuthFixture 创建内存 SQLite、真实领域服务和完整 HTTP Handler。
 func newAuthFixture(t *testing.T) authFixture {
@@ -64,6 +103,24 @@ func newAuthFixtureWithOpenAIAndWriteTimeout(
 	t *testing.T,
 	openAIClient *openaiupstream.Client,
 	writeTimeout time.Duration,
+) authFixture {
+	// 1. 默认夹具只启用 OpenAI 适配器，同时保留完整多渠道路由行为。
+	return newAuthFixtureWithRouterFactory(
+		t,
+		openAIClient,
+		writeTimeout,
+		func(providerChannels *provider.Service) *routing.Service {
+			return newOpenAIOnlyTestRouter(t, providerChannels, openAIClient)
+		},
+	)
+}
+
+// newAuthFixtureWithRouterFactory 创建可注入完整多协议路由服务的认证夹具。
+func newAuthFixtureWithRouterFactory(
+	t *testing.T,
+	openAIClient *openaiupstream.Client,
+	writeTimeout time.Duration,
+	routerFactory testRouterFactory,
 ) authFixture {
 	// 标记为测试辅助函数，使依赖初始化失败定位到具体测试。
 	t.Helper()
@@ -111,7 +168,16 @@ func newAuthFixtureWithOpenAIAndWriteTimeout(
 	if err != nil {
 		t.Fatalf("new provider channel service: %v", err)
 	}
-	// 3. 幂等引导管理员并创建一个操作员。
+	// 3. 在渠道服务就绪后构造与当前测试协议集合匹配的路由服务。
+	if routerFactory == nil {
+		t.Fatal("test router factory is nil")
+	}
+	router := routerFactory(providerChannels)
+	if router == nil {
+		t.Fatal("test router is nil")
+	}
+
+	// 4. 幂等引导管理员并创建一个操作员。
 	admin, created, err := service.BootstrapAdmin(ctx, "admin@example.com", "administrator-password")
 	if err != nil || !created {
 		t.Fatalf("bootstrap admin = %+v, %t, %v", admin, created, err)
@@ -124,7 +190,7 @@ func newAuthFixtureWithOpenAIAndWriteTimeout(
 		t.Fatalf("create operator: %v", err)
 	}
 
-	// 4. 注入真实服务并返回可复用测试夹具。
+	// 5. 注入真实服务并返回可复用测试夹具。
 	logs := &bytes.Buffer{}
 	logger := slog.New(slog.NewJSONHandler(logs, nil))
 	handler := NewHandler(Dependencies{
@@ -135,6 +201,7 @@ func newAuthFixtureWithOpenAIAndWriteTimeout(
 		APITokens:        apiTokens,
 		ProviderChannels: providerChannels,
 		OpenAI:           openAIClient,
+		Router:           router,
 		WriteTimeout:     writeTimeout,
 	})
 	return authFixture{
@@ -146,6 +213,77 @@ func newAuthFixtureWithOpenAIAndWriteTimeout(
 		admin:            admin,
 		operator:         operator,
 	}
+}
+
+// newOpenAIOnlyTestRouter 使用指定 OpenAI 客户端构造应用测试默认路由服务。
+func newOpenAIOnlyTestRouter(
+	t *testing.T,
+	providerChannels *provider.Service,
+	openAIClient *openaiupstream.Client,
+) *routing.Service {
+	// 1. OpenAI 聊天与 Responses 使用同一个经过测试定制的客户端。
+	t.Helper()
+	openAIAdapter, err := routing.NewOpenAIAdapter(openAIClient)
+	if err != nil {
+		t.Fatalf("new OpenAI routing adapter: %v", err)
+	}
+	responseAdapter, err := routing.NewOpenAIResponseAdapter(openAIClient)
+	if err != nil {
+		t.Fatalf("new OpenAI response adapter: %v", err)
+	}
+
+	// 2. 未配置协议使用不会访问网络的固定占位适配器。
+	unavailableAdapter := unavailableTestChatAdapter{}
+	return newTestRoutingService(
+		t,
+		providerChannels,
+		openAIAdapter,
+		unavailableAdapter,
+		unavailableAdapter,
+		responseAdapter,
+	)
+}
+
+// newTestRoutingService 使用确定性选择器构造完整应用测试路由服务。
+func newTestRoutingService(
+	t *testing.T,
+	providerChannels *provider.Service,
+	openAIAdapter routing.ChatAdapter,
+	anthropicAdapter routing.ChatAdapter,
+	geminiAdapter routing.ChatAdapter,
+	responseAdapter routing.ResponseAdapter,
+) *routing.Service {
+	// 1. 固定票据使相同优先级测试结果可重复，同时仍执行真实加权选择代码。
+	t.Helper()
+	selector, err := routing.NewSelector(testRoutingTicketSource{})
+	if err != nil {
+		t.Fatalf("new routing selector: %v", err)
+	}
+	circuit, err := routing.NewCircuitBreaker(routing.CircuitOptions{
+		FailureThreshold:  3,
+		OpenDuration:      time.Second,
+		RateLimitDuration: time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new routing circuit breaker: %v", err)
+	}
+
+	// 2. 两次尝试覆盖主要渠道失败后切换备用渠道的应用契约。
+	router, err := routing.NewService(routing.ServiceOptions{
+		Channels:     providerChannels,
+		Selector:     selector,
+		Circuit:      circuit,
+		OpenAI:       openAIAdapter,
+		Anthropic:    anthropicAdapter,
+		Gemini:       geminiAdapter,
+		Responses:    responseAdapter,
+		MaxAttempts:  2,
+		TotalTimeout: 5 * time.Second,
+	})
+	if err != nil {
+		t.Fatalf("new routing service: %v", err)
+	}
+	return router
 }
 
 // TestLoginAndCurrentUser 验证登录成功、JWT 返回和当前用户接口脱敏。

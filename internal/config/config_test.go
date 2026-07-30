@@ -34,6 +34,13 @@ func TestLoadDefaults(t *testing.T) {
 		cfg.Upstream.StreamMaxDuration != 10*time.Minute {
 		t.Fatalf("unexpected upstream config: %+v", cfg.Upstream)
 	}
+	if cfg.Routing.MaxAttempts != 2 ||
+		cfg.Routing.TotalTimeout != 25*time.Second ||
+		cfg.Routing.FailureThreshold != 3 ||
+		cfg.Routing.OpenDuration != 30*time.Second ||
+		cfg.Routing.RateLimitDuration != 10*time.Second {
+		t.Fatalf("unexpected routing config: %+v", cfg.Routing)
+	}
 }
 
 // TestLoadOverrides 验证显式环境值会覆盖对应默认配置。
@@ -46,6 +53,11 @@ func TestLoadOverrides(t *testing.T) {
 		"PROVIDER_REQUEST_TIMEOUT":     "45s",
 		"PROVIDER_STREAM_IDLE_TIMEOUT": "90s",
 		"PROVIDER_STREAM_MAX_DURATION": "15m",
+		"ROUTING_MAX_ATTEMPTS":         "4",
+		"ROUTING_TOTAL_TIMEOUT":        "75s",
+		"ROUTING_FAILURE_THRESHOLD":    "7",
+		"ROUTING_OPEN_DURATION":        "2m",
+		"ROUTING_RATE_LIMIT_DURATION":  "45s",
 		"HTTP_ADDR":                    "0.0.0.0:9000",
 		"HTTP_SHUTDOWN_TIMEOUT":        "15s",
 		"LOG_LEVEL":                    "debug",
@@ -75,6 +87,13 @@ func TestLoadOverrides(t *testing.T) {
 		cfg.Upstream.StreamIdleTimeout != 90*time.Second ||
 		cfg.Upstream.StreamMaxDuration != 15*time.Minute {
 		t.Fatalf("upstream override not applied: %+v", cfg.Upstream)
+	}
+	if cfg.Routing.MaxAttempts != 4 ||
+		cfg.Routing.TotalTimeout != 75*time.Second ||
+		cfg.Routing.FailureThreshold != 7 ||
+		cfg.Routing.OpenDuration != 2*time.Minute ||
+		cfg.Routing.RateLimitDuration != 45*time.Second {
+		t.Fatalf("routing override not applied: %+v", cfg.Routing)
 	}
 }
 
@@ -221,6 +240,116 @@ func TestLoadValidatesProviderStreamTimeouts(t *testing.T) {
 	}
 
 	// 逐项加载错误配置并验证启动前聚合校验。
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Load(func(key string) (string, bool) {
+				value, ok := test.values[key]
+				return value, ok
+			})
+			if err == nil || !strings.Contains(err.Error(), test.expected) {
+				t.Fatalf("Load() error = %v, want %s", err, test.expected)
+			}
+		})
+	}
+}
+
+// TestLoadValidatesRoutingConfiguration 验证尝试次数、总预算和熔断参数边界。
+func TestLoadValidatesRoutingConfiguration(t *testing.T) {
+	// tests 描述单个或成组覆盖值以及必须出现的公开定位字段。
+	tests := []struct {
+		// name 是子测试名称。
+		name string
+		// values 是本次加载使用的环境覆盖。
+		values map[string]string
+		// expected 是期望错误包含的配置键或关系说明。
+		expected string
+	}{
+		{
+			name:     "attempts parse",
+			values:   map[string]string{"ROUTING_MAX_ATTEMPTS": "many"},
+			expected: "ROUTING_MAX_ATTEMPTS",
+		},
+		{
+			name:     "attempts too small",
+			values:   map[string]string{"ROUTING_MAX_ATTEMPTS": "0"},
+			expected: "ROUTING_MAX_ATTEMPTS",
+		},
+		{
+			name:     "attempts too large",
+			values:   map[string]string{"ROUTING_MAX_ATTEMPTS": "6"},
+			expected: "ROUTING_MAX_ATTEMPTS",
+		},
+		{
+			name:     "total parse",
+			values:   map[string]string{"ROUTING_TOTAL_TIMEOUT": "later"},
+			expected: "ROUTING_TOTAL_TIMEOUT",
+		},
+		{
+			name:     "total too short",
+			values:   map[string]string{"ROUTING_TOTAL_TIMEOUT": "500ms"},
+			expected: "ROUTING_TOTAL_TIMEOUT",
+		},
+		{
+			name:     "total too long",
+			values:   map[string]string{"ROUTING_TOTAL_TIMEOUT": "6m"},
+			expected: "ROUTING_TOTAL_TIMEOUT",
+		},
+		{
+			name: "total shorter than attempt",
+			values: map[string]string{
+				"PROVIDER_REQUEST_TIMEOUT": "30s",
+				"ROUTING_TOTAL_TIMEOUT":    "20s",
+			},
+			expected: "must not be shorter than PROVIDER_REQUEST_TIMEOUT",
+		},
+		{
+			name:     "failure threshold parse",
+			values:   map[string]string{"ROUTING_FAILURE_THRESHOLD": "many"},
+			expected: "ROUTING_FAILURE_THRESHOLD",
+		},
+		{
+			name:     "failure threshold too small",
+			values:   map[string]string{"ROUTING_FAILURE_THRESHOLD": "0"},
+			expected: "ROUTING_FAILURE_THRESHOLD",
+		},
+		{
+			name:     "failure threshold too large",
+			values:   map[string]string{"ROUTING_FAILURE_THRESHOLD": "21"},
+			expected: "ROUTING_FAILURE_THRESHOLD",
+		},
+		{
+			name:     "open duration parse",
+			values:   map[string]string{"ROUTING_OPEN_DURATION": "later"},
+			expected: "ROUTING_OPEN_DURATION",
+		},
+		{
+			name:     "open duration too short",
+			values:   map[string]string{"ROUTING_OPEN_DURATION": "500ms"},
+			expected: "ROUTING_OPEN_DURATION",
+		},
+		{
+			name:     "open duration too long",
+			values:   map[string]string{"ROUTING_OPEN_DURATION": "11m"},
+			expected: "ROUTING_OPEN_DURATION",
+		},
+		{
+			name:     "rate limit duration parse",
+			values:   map[string]string{"ROUTING_RATE_LIMIT_DURATION": "later"},
+			expected: "ROUTING_RATE_LIMIT_DURATION",
+		},
+		{
+			name:     "rate limit duration too short",
+			values:   map[string]string{"ROUTING_RATE_LIMIT_DURATION": "500ms"},
+			expected: "ROUTING_RATE_LIMIT_DURATION",
+		},
+		{
+			name:     "rate limit duration too long",
+			values:   map[string]string{"ROUTING_RATE_LIMIT_DURATION": "11m"},
+			expected: "ROUTING_RATE_LIMIT_DURATION",
+		},
+	}
+
+	// 逐项加载错误配置，确保服务启动前返回稳定聚合错误。
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := Load(func(key string) (string, bool) {

@@ -38,6 +38,8 @@ func TestAdminProviderChannelLifecycle(t *testing.T) {
 	// Assert：响应只包含规范化公开元数据。
 	if created.Status != provider.StatusDisabled ||
 		created.BaseURL != "https://api.openai.com/v1" ||
+		created.Priority != 100 ||
+		created.Weight != 100 ||
 		!created.CredentialConfigured ||
 		created.EncryptedCredential != "" {
 		t.Fatalf("created channel = %+v", created)
@@ -90,6 +92,131 @@ func TestAdminProviderChannelLifecycle(t *testing.T) {
 		firstCredential,
 		secondCredential,
 	)
+}
+
+// TestAdminUpdatesProviderChannelRouting 验证完整路由配置更新、权限和输入边界。
+func TestAdminUpdatesProviderChannelRouting(t *testing.T) {
+	// 1. 管理员创建显式零优先级的启用渠道，并保留测试凭据用于泄露检查。
+	fixture := newAuthFixture(t)
+	adminToken := performLogin(t, fixture.handler, "admin@example.com", "administrator-password").AccessToken
+	operatorToken := performLogin(t, fixture.handler, "operator@example.com", "operator-password").AccessToken
+	credential := "test-provider-routing-secret"
+	createBody := fmt.Sprintf(
+		`{"name":"Routed","provider":"openai","base_url":"https://api.openai.com/v1","credential":%q,"status":"active","priority":0,"weight":250}`,
+		credential,
+	)
+	createdRecorder := request(
+		fixture.handler,
+		http.MethodPost,
+		"/api/v1/admin/channels",
+		createBody,
+		adminToken,
+	)
+	if createdRecorder.Code != http.StatusCreated {
+		t.Fatalf("create response = %d %s", createdRecorder.Code, createdRecorder.Body.String())
+	}
+	var created provider.Channel
+	if err := json.NewDecoder(createdRecorder.Body).Decode(&created); err != nil {
+		t.Fatalf("decode created channel: %v", err)
+	}
+	if created.Priority != 0 || created.Weight != 250 {
+		t.Fatalf("created routing = %d/%d", created.Priority, created.Weight)
+	}
+	routingPath := "/api/v1/admin/channels/" + created.ID + "/routing"
+
+	// 2. PUT 必须一次性更新优先级和权重并返回公开渠道实体。
+	updatedRecorder := request(
+		fixture.handler,
+		http.MethodPut,
+		routingPath,
+		`{"priority":20,"weight":300}`,
+		adminToken,
+	)
+	if updatedRecorder.Code != http.StatusOK ||
+		updatedRecorder.Header().Get("Cache-Control") != "no-store" {
+		t.Fatalf("update response = %d %s", updatedRecorder.Code, updatedRecorder.Body.String())
+	}
+	var updated provider.Channel
+	if err := json.NewDecoder(updatedRecorder.Body).Decode(&updated); err != nil {
+		t.Fatalf("decode updated channel: %v", err)
+	}
+	if updated.ID != created.ID ||
+		updated.Priority != 20 ||
+		updated.Weight != 300 ||
+		updated.Status != created.Status ||
+		updated.Name != created.Name ||
+		updated.EncryptedCredential != "" {
+		t.Fatalf("updated channel = %+v", updated)
+	}
+	resolved, err := fixture.providerChannels.Resolve(context.Background(), created.ID)
+	if err != nil || resolved.Credential != credential {
+		t.Fatalf("Resolve() = %+v, %v", resolved.Channel, err)
+	}
+	assertProviderCredentialAbsent(
+		t,
+		createdRecorder.Body.String()+updatedRecorder.Body.String(),
+		fixture.logs.String(),
+		credential,
+	)
+
+	// 3. 相同 PUT 可以幂等重放，且不会改变返回配置。
+	repeated := request(
+		fixture.handler,
+		http.MethodPut,
+		routingPath,
+		`{"priority":20,"weight":300}`,
+		adminToken,
+	)
+	if repeated.Code != http.StatusOK ||
+		!strings.Contains(repeated.Body.String(), `"priority":20`) ||
+		!strings.Contains(repeated.Body.String(), `"weight":300`) {
+		t.Fatalf("repeated response = %d %s", repeated.Code, repeated.Body.String())
+	}
+
+	// 4. 缺失字段、非整数和越界值必须返回固定输入错误。
+	for _, body := range []string{
+		`{"priority":20}`,
+		`{"weight":300}`,
+		`{"priority":1.5,"weight":300}`,
+		`{"priority":-1,"weight":300}`,
+		`{"priority":20,"weight":0}`,
+		`{"priority":20,"weight":1001}`,
+	} {
+		recorder := request(fixture.handler, http.MethodPut, routingPath, body, adminToken)
+		if recorder.Code != http.StatusBadRequest ||
+			!strings.Contains(recorder.Body.String(), `"code":"invalid_request"`) {
+			t.Fatalf("invalid routing response = %d %s", recorder.Code, recorder.Body.String())
+		}
+	}
+
+	// 5. 非法或不存在 ID 使用 404，操作员在领域服务前被 RBAC 拒绝。
+	for _, path := range []string{
+		"/api/v1/admin/channels/not-an-id/routing",
+		"/api/v1/admin/channels/ffeeddccbbaa99887766554433221100/routing",
+	} {
+		recorder := request(
+			fixture.handler,
+			http.MethodPut,
+			path,
+			`{"priority":20,"weight":300}`,
+			adminToken,
+		)
+		if recorder.Code != http.StatusNotFound ||
+			!strings.Contains(recorder.Body.String(), `"code":"channel_not_found"`) {
+			t.Fatalf("not found response = %d %s", recorder.Code, recorder.Body.String())
+		}
+	}
+	forbidden := request(
+		fixture.handler,
+		http.MethodPut,
+		routingPath,
+		`{"priority":20,"weight":300}`,
+		operatorToken,
+	)
+	if forbidden.Code != http.StatusForbidden ||
+		!strings.Contains(forbidden.Body.String(), `"code":"forbidden"`) {
+		t.Fatalf("forbidden response = %d %s", forbidden.Code, forbidden.Body.String())
+	}
 }
 
 // TestOperatorCannotManageProviderChannels 验证 operator 不能读取或创建渠道。

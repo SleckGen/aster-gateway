@@ -41,7 +41,7 @@ func NewService(store Store, protector Protector) (*Service, error) {
 // Create 校验渠道输入、加密凭据并保存公开元数据。
 func (s *Service) Create(ctx context.Context, input CreateInput) (Channel, error) {
 	// 1. 规范化并校验不敏感的渠道元数据。
-	name, providerKind, baseURL, status, err := normalizeChannel(input)
+	name, providerKind, baseURL, status, priority, weight, err := normalizeChannel(input)
 	if err != nil {
 		return Channel{}, err
 	}
@@ -67,6 +67,8 @@ func (s *Service) Create(ctx context.Context, input CreateInput) (Channel, error
 		BaseURL:             baseURL,
 		EncryptedCredential: encrypted,
 		Status:              status,
+		Priority:            priority,
+		Weight:              weight,
 	})
 	if err != nil {
 		return Channel{}, fmt.Errorf("create provider channel: %w", err)
@@ -84,6 +86,26 @@ func (s *Service) List(ctx context.Context) ([]Channel, error) {
 	return channels, nil
 }
 
+// RouteCandidates 返回指定服务商全部启用渠道的非敏感路由元数据。
+func (s *Service) RouteCandidates(ctx context.Context, kind Kind) ([]RouteCandidate, error) {
+	// 1. 非法服务商类型不能进入持久化查询。
+	if !kind.Valid() {
+		return nil, ErrNoActiveChannel
+	}
+	// 2. 仓储层只读取路由所需字段，并负责稳定排序。
+	candidates, err := s.store.ListActiveRouteCandidates(ctx, kind)
+	if err != nil {
+		return nil, fmt.Errorf("list active provider route candidates: %w", err)
+	}
+	// 3. 对持久化结果执行纵深校验，非法数据必须整体失败而不能静默跳过。
+	for _, candidate := range candidates {
+		if !candidate.ValidFor(kind) {
+			return nil, errors.New("provider route candidate is invalid")
+		}
+	}
+	return candidates, nil
+}
+
 // SetStatus 校验渠道 ID 和状态并持久化变更。
 func (s *Service) SetStatus(ctx context.Context, id string, status Status) (Channel, error) {
 	// 1. 在查询数据库前拒绝非法 ID 与状态。
@@ -97,6 +119,29 @@ func (s *Service) SetStatus(ctx context.Context, id string, status Status) (Chan
 	channel, err := s.store.UpdateProviderChannelStatus(ctx, id, status)
 	if err != nil {
 		return Channel{}, fmt.Errorf("update provider channel status: %w", err)
+	}
+	return channel, nil
+}
+
+// SetRouting 校验并原子更新渠道优先级和相对权重。
+func (s *Service) SetRouting(
+	ctx context.Context,
+	id string,
+	priority int,
+	weight int,
+) (Channel, error) {
+	// 1. 非法 ID 与不存在渠道使用相同错误，避免无效查询。
+	if !validID(id) {
+		return Channel{}, ErrChannelNotFound
+	}
+	// 2. 两个路由字段必须作为一组通过领域约束。
+	if err := validateRouting(priority, weight); err != nil {
+		return Channel{}, err
+	}
+	// 3. 仓储层使用单条更新语句写入完整路由配置。
+	channel, err := s.store.UpdateProviderChannelRouting(ctx, id, priority, weight)
+	if err != nil {
+		return Channel{}, fmt.Errorf("update provider channel routing: %w", err)
 	}
 	return channel, nil
 }
@@ -183,24 +228,36 @@ func (s *Service) ResolveSoleActive(ctx context.Context, kind Kind) (ResolvedCha
 
 // resolveCredential 验证渠道密文并构造请求生命周期内的可调用渠道。
 func (s *Service) resolveCredential(channel Channel) (ResolvedChannel, error) {
-	// 验证密文完整性和渠道 ID 上下文绑定。
+	// 1. 验证密文完整性和渠道 ID 上下文绑定。
 	plaintext, err := s.protector.Open(channel.EncryptedCredential, credentialContext(channel.ID))
 	if err != nil {
-		return ResolvedChannel{}, fmt.Errorf("decrypt provider credential: %w", err)
+		// 同时包装稳定分类和底层安全原因，供路由决策与内部诊断分别匹配。
+		return ResolvedChannel{}, fmt.Errorf(
+			"%w: decrypt provider credential: %w",
+			ErrCredentialUnavailable,
+			err,
+		)
+	}
+	// 2. 解密结果仍需满足凭据领域边界，异常保护器不能返回空明文作为成功结果。
+	if err := validateCredential(plaintext); err != nil {
+		return ResolvedChannel{}, fmt.Errorf(
+			"%w: decrypted provider credential is invalid",
+			ErrCredentialUnavailable,
+		)
 	}
 	return ResolvedChannel{Channel: channel, Credential: plaintext}, nil
 }
 
 // normalizeChannel 规范化并校验渠道公开字段。
-func normalizeChannel(input CreateInput) (string, Kind, string, Status, error) {
+func normalizeChannel(input CreateInput) (string, Kind, string, Status, int, int, error) {
 	// 1. 名称按 Unicode 字符计数并清理首尾空白。
 	name := strings.TrimSpace(input.Name)
 	if utf8.RuneCountInString(name) == 0 || utf8.RuneCountInString(name) > maxNameRunes {
-		return "", "", "", "", &ValidationError{Message: "name must contain between 1 and 80 characters"}
+		return "", "", "", "", 0, 0, &ValidationError{Message: "name must contain between 1 and 80 characters"}
 	}
 	// 2. 当前版本只接受已经实现独立适配器边界的服务商类型。
 	if !input.Provider.Valid() {
-		return "", "", "", "", &ValidationError{Message: "provider must be openai, anthropic, or gemini"}
+		return "", "", "", "", 0, 0, &ValidationError{Message: "provider must be openai, anthropic, or gemini"}
 	}
 	// 3. 地址必须是无凭据、查询和片段的 HTTPS 根地址。
 	parsed, err := url.Parse(strings.TrimSpace(input.BaseURL))
@@ -211,7 +268,7 @@ func normalizeChannel(input CreateInput) (string, Kind, string, Status, error) {
 		parsed.ForceQuery ||
 		parsed.RawQuery != "" ||
 		parsed.Fragment != "" {
-		return "", "", "", "", &ValidationError{Message: "base_url must be an HTTPS URL without credentials, query, or fragment"}
+		return "", "", "", "", 0, 0, &ValidationError{Message: "base_url must be an HTTPS URL without credentials, query, or fragment"}
 	}
 	baseURL := strings.TrimRight(parsed.String(), "/")
 	// 4. 空状态使用安全的默认禁用值。
@@ -220,9 +277,55 @@ func normalizeChannel(input CreateInput) (string, Kind, string, Status, error) {
 		status = StatusDisabled
 	}
 	if !status.Valid() {
-		return "", "", "", "", &ValidationError{Message: "status must be active or disabled"}
+		return "", "", "", "", 0, 0, &ValidationError{Message: "status must be active or disabled"}
 	}
-	return name, input.Provider, baseURL, status, nil
+	// 5. 省略的路由字段使用稳定默认值，显式零优先级保持原值。
+	priority, weight, err := normalizeRouting(input.Priority, input.Weight)
+	if err != nil {
+		return "", "", "", "", 0, 0, err
+	}
+	return name, input.Provider, baseURL, status, priority, weight, nil
+}
+
+// normalizeRouting 为可选创建字段补充默认值并校验完整路由配置。
+func normalizeRouting(priorityInput *int, weightInput *int) (int, int, error) {
+	// 1. 分别使用默认值初始化两个独立字段。
+	priority := defaultRoutingPriority
+	weight := defaultRoutingWeight
+	// 2. 只有调用方明确提供字段时才覆盖默认值。
+	if priorityInput != nil {
+		priority = *priorityInput
+	}
+	if weightInput != nil {
+		weight = *weightInput
+	}
+	// 3. 默认值和显式值统一通过同一套领域校验。
+	if err := validateRouting(priority, weight); err != nil {
+		return 0, 0, err
+	}
+	return priority, weight, nil
+}
+
+// validateRouting 返回路由优先级或权重的安全字段校验错误。
+func validateRouting(priority int, weight int) error {
+	// 1. 优先级允许显式零值，但不能超出固定整数范围。
+	if priority < minRoutingPriority || priority > maxRoutingPriority {
+		return &ValidationError{Message: "priority must be between 0 and 1000"}
+	}
+	// 2. 权重必须为正，停用语义由渠道状态单独承担。
+	if weight < minRoutingWeight || weight > maxRoutingWeight {
+		return &ValidationError{Message: "weight must be between 1 and 1000"}
+	}
+	return nil
+}
+
+// validRouting 判断完整路由配置是否处于允许范围。
+func validRouting(priority int, weight int) bool {
+	// 持久化数据校验只返回布尔结果，避免把数据库原值写入错误。
+	return priority >= minRoutingPriority &&
+		priority <= maxRoutingPriority &&
+		weight >= minRoutingWeight &&
+		weight <= maxRoutingWeight
 }
 
 // validateCredential 校验凭据字节长度和边界空白。

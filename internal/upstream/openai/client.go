@@ -197,10 +197,13 @@ func (c *Client) ListModels(ctx context.Context, channel provider.ResolvedChanne
 	// 3. 发送请求并把网络与超时失败转换为稳定分类。
 	response, err := c.httpClient.Do(request)
 	if err != nil {
-		if isTimeout(ctx, err) {
-			return nil, &Error{Kind: ErrTimeout}
+		return nil, classifyRequestError(ctx, err)
+	}
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
 		}
-		return nil, &Error{Kind: ErrUnavailable}
+		return nil, contextErr
 	}
 	defer response.Body.Close()
 
@@ -211,7 +214,10 @@ func (c *Client) ListModels(ctx context.Context, channel provider.ResolvedChanne
 	// 5. 读取带硬上限的成功响应。
 	body, err := readLimited(response.Body, maxResponseBytes)
 	if err != nil {
-		return nil, &Error{Kind: classifyBodyReadError(ctx, err)}
+		return nil, classifyBodyReadError(ctx, err)
+	}
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		return nil, contextErr
 	}
 	// 6. 解析顶层对象并拒绝尾随 JSON。
 	var envelope modelsEnvelope
@@ -253,6 +259,9 @@ func readUpstreamError(ctx context.Context, response *http.Response) error {
 		kind = ErrAuthentication
 	case response.StatusCode == http.StatusTooManyRequests:
 		kind = ErrRateLimited
+	case response.StatusCode == http.StatusRequestTimeout ||
+		response.StatusCode == http.StatusGatewayTimeout:
+		kind = ErrTimeout
 	case response.StatusCode >= 500:
 		kind = ErrUnavailable
 	}
@@ -316,17 +325,47 @@ func apiEndpoint(baseURL, relativePath string) (string, error) {
 	return parsed.JoinPath(relativePath).String(), nil
 }
 
+// classifyRequestError 把普通请求发送失败转换为稳定错误并保留调用方取消语义。
+func classifyRequestError(ctx context.Context, err error) error {
+	// 1. 父上下文状态优先，避免把下游主动取消误计为渠道故障。
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		return contextErr
+	}
+	// 2. 网络超时与其他传输失败分别映射为超时和不可用。
+	if isTimeout(ctx, err) {
+		return &Error{Kind: ErrTimeout}
+	}
+	return &Error{Kind: ErrUnavailable}
+}
+
 // classifyBodyReadError 把成功响应正文读取失败转换为稳定上游错误分类。
 func classifyBodyReadError(ctx context.Context, err error) error {
-	// 响应超限属于契约错误，超时和其他传输读取错误分别归类。
+	// 1. 父上下文取消或截止必须先于底层读取错误完成分类。
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		return contextErr
+	}
+	// 2. 响应超限属于契约错误，超时和其他传输读取错误分别归类。
 	switch {
 	case errors.Is(err, errResponseTooLarge):
-		return ErrInvalidResponse
+		return &Error{Kind: ErrInvalidResponse}
 	case isTimeout(ctx, err):
-		return ErrTimeout
+		return &Error{Kind: ErrTimeout}
 	default:
-		return ErrUnavailable
+		return &Error{Kind: ErrUnavailable}
 	}
+}
+
+// requestContextError 返回普通请求父上下文对应的稳定终止语义。
+func requestContextError(ctx context.Context) error {
+	// 1. 主动取消原样返回，使 HTTP 层可以静默结束而不触发故障转移。
+	if ctx != nil && errors.Is(ctx.Err(), context.Canceled) {
+		return context.Canceled
+	}
+	// 2. 父截止时间仍属于可公开映射的上游超时。
+	if ctx != nil && errors.Is(ctx.Err(), context.DeadlineExceeded) {
+		return &Error{Kind: ErrTimeout}
+	}
+	return nil
 }
 
 // decodeSingleJSON 解码单个 JSON 值并拒绝尾随内容。

@@ -9,12 +9,11 @@ import (
 	"time"
 
 	"aster-gateway/internal/httpx"
-	"aster-gateway/internal/provider"
-	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/routing"
 )
 
-// openAIStreamOpener 打开一次经过具体协议请求校验的上游事件流。
-type openAIStreamOpener func(context.Context) (*openaiupstream.EventStream, error)
+// openAIStreamOpener 打开一次已经完成路由和首事件预读的兼容事件流。
+type openAIStreamOpener func(context.Context) (*routing.Stream, error)
 
 // openAIErrorEnvelope 是兼容 OpenAI 客户端的公开错误响应顶层结构。
 type openAIErrorEnvelope struct {
@@ -50,7 +49,7 @@ func relayOpenAIEventStream(
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 			return
 		}
-		writeOpenAIUpstreamError(w, logger, operation, err, knownParam)
+		writeOpenAIRoutingError(w, logger, operation, err, knownParam)
 		return
 	}
 	defer stream.Close()
@@ -61,7 +60,7 @@ func relayOpenAIEventStream(
 		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 			return
 		}
-		writeOpenAIUpstreamError(w, logger, operation, err, knownParam)
+		writeOpenAIRoutingError(w, logger, operation, err, knownParam)
 		return
 	}
 
@@ -82,10 +81,12 @@ func relayOpenAIEventStream(
 		return
 	}
 	if event.Done {
+		// 5. 只有终止事件完整写入并 Flush 成功后，才允许路由层复位渠道健康状态。
+		stream.AcknowledgeTerminal()
 		return
 	}
 
-	// 5. 后续事件只能继续 SSE 或结束连接，绝不在已提交响应中写入 JSON 错误。
+	// 6. 后续事件只能继续 SSE 或结束连接，绝不在已提交响应中写入 JSON 错误。
 	for {
 		event, err = stream.Next()
 		if err != nil {
@@ -103,6 +104,8 @@ func relayOpenAIEventStream(
 			return
 		}
 		if event.Done {
+			// 7. 终止确认严格位于下游写入成功之后；写入失败由延迟 Close 中性放弃。
+			stream.AcknowledgeTerminal()
 			return
 		}
 	}
@@ -113,7 +116,7 @@ func writeOpenAIStreamEvent(
 	ctx context.Context,
 	w http.ResponseWriter,
 	controller *http.ResponseController,
-	event openaiupstream.StreamEvent,
+	event routing.StreamEvent,
 	writeTimeout time.Duration,
 ) error {
 	// 1. 写入前重新确认下游连接仍然有效。
@@ -165,16 +168,16 @@ func logOpenAIStreamTermination(
 		return
 	}
 
-	// 2. 上游错误只记录稳定分类，不写入底层错误文本或 SSE 内容。
+	// 2. 路由错误只记录稳定分类，不写入底层错误文本或 SSE 内容。
 	switch {
-	case errors.Is(err, openaiupstream.ErrTimeout):
-		logger.Warn("OpenAI stream timed out", "operation", operation)
-	case errors.Is(err, openaiupstream.ErrInvalidResponse):
-		logger.Warn("OpenAI stream returned invalid response", "operation", operation)
-	case errors.Is(err, openaiupstream.ErrUnavailable):
-		logger.Warn("OpenAI stream became unavailable", "operation", operation)
+	case errors.Is(err, routing.ErrTimeout):
+		logger.Warn("model stream timed out", "operation", operation)
+	case errors.Is(err, routing.ErrInvalidResponse):
+		logger.Warn("model stream returned invalid response", "operation", operation)
+	case errors.Is(err, routing.ErrUnavailable):
+		logger.Warn("model stream became unavailable", "operation", operation)
 	default:
-		logger.Debug("OpenAI stream client connection closed", "operation", operation)
+		logger.Debug("model stream client connection closed", "operation", operation)
 	}
 }
 
@@ -197,82 +200,50 @@ func writeOpenAIAuthenticationError(
 	)
 }
 
-// writeOpenAIChannelError 把唯一渠道选择错误映射为固定 503。
-func writeOpenAIChannelError(
+// writeOpenAIRoutingError 把路由失败映射为稳定的 OpenAI 兼容公共错误。
+func writeOpenAIRoutingError(
 	w http.ResponseWriter,
 	logger *slog.Logger,
 	operation string,
 	err error,
 	knownParam func(string) bool,
 ) {
-	// 1. 没有渠道和多个渠道对调用方使用相同结果，具体原因只进入固定服务端日志。
-	switch {
-	case errors.Is(err, provider.ErrNoActiveChannel):
-		logger.Warn("OpenAI request has no active channel", "operation", operation)
-	case errors.Is(err, provider.ErrAmbiguousActiveChannels):
-		logger.Warn("OpenAI request has multiple active channels", "operation", operation)
-	default:
-		logger.Error("OpenAI channel resolution failed", "operation", operation, "error", err)
+	// 1. 仅从路由错误读取经过白名单约束的固定字段名。
+	paramName := ""
+	var routingErr *routing.Error
+	if errors.As(err, &routingErr) {
+		paramName = routingErr.Param
 	}
-	// 2. 公开响应不暴露渠道数量、名称、地址或凭据状态。
-	writeOpenAICompatibleError(
-		w,
-		http.StatusServiceUnavailable,
-		"provider is unavailable",
-		"api_error",
-		"",
-		"provider_unavailable",
-		knownParam,
-	)
-}
 
-// writeOpenAIUpstreamError 把上游失败映射为稳定公共错误。
-func writeOpenAIUpstreamError(
-	w http.ResponseWriter,
-	logger *slog.Logger,
-	operation string,
-	err error,
-	knownParam func(string) bool,
-) {
-	// 1. upstreamErr 只包含经过字符和长度限制的安全诊断字段。
-	var upstreamErr *openaiupstream.Error
-	_ = errors.As(err, &upstreamErr)
-
-	// 2. 除认证和限流外的上游 4xx 表示模型或请求参数被拒绝。
-	if upstreamErr != nil &&
-		upstreamErr.StatusCode >= http.StatusBadRequest &&
-		upstreamErr.StatusCode < http.StatusInternalServerError &&
-		upstreamErr.StatusCode != http.StatusUnauthorized &&
-		upstreamErr.StatusCode != http.StatusForbidden &&
-		upstreamErr.StatusCode != http.StatusTooManyRequests {
-		logger.Warn(
-			"OpenAI rejected public request",
-			"operation",
-			operation,
-			"status",
-			upstreamErr.StatusCode,
+	// 2. 每个稳定分类只使用固定状态、文案和日志，不转发底层错误或上游正文。
+	switch {
+	case errors.Is(err, routing.ErrInvalidRequest):
+		logger.Debug("model request was rejected locally", "operation", operation)
+		writeOpenAICompatibleError(
+			w,
+			http.StatusBadRequest,
+			"invalid request body",
+			"invalid_request_error",
+			paramName,
+			"invalid_request",
+			knownParam,
 		)
+	case errors.Is(err, routing.ErrProviderRejected):
+		logger.Warn("provider rejected public request", "operation", operation)
 		writeOpenAICompatibleError(
 			w,
 			http.StatusBadRequest,
 			"provider rejected the request",
 			"invalid_request_error",
-			"",
+			paramName,
 			"provider_rejected_request",
 			knownParam,
 		)
-		return
-	}
-
-	// 3. 其余稳定分类使用固定状态和文案，不转发上游错误正文。
-	switch {
-	case errors.Is(err, openaiupstream.ErrAuthentication):
+	case errors.Is(err, routing.ErrAuthentication):
 		logger.Warn(
-			"OpenAI authentication failed",
+			"provider authentication failed",
 			"operation",
 			operation,
-			"status",
-			openAIUpstreamStatus(upstreamErr),
 		)
 		writeOpenAICompatibleError(
 			w,
@@ -283,13 +254,11 @@ func writeOpenAIUpstreamError(
 			"provider_authentication_failed",
 			knownParam,
 		)
-	case errors.Is(err, openaiupstream.ErrRateLimited):
+	case errors.Is(err, routing.ErrRateLimited):
 		logger.Warn(
-			"OpenAI request was rate limited",
+			"provider request was rate limited",
 			"operation",
 			operation,
-			"status",
-			openAIUpstreamStatus(upstreamErr),
 		)
 		writeOpenAICompatibleError(
 			w,
@@ -300,13 +269,11 @@ func writeOpenAIUpstreamError(
 			"provider_rate_limited",
 			knownParam,
 		)
-	case errors.Is(err, openaiupstream.ErrTimeout):
+	case errors.Is(err, routing.ErrTimeout):
 		logger.Warn(
-			"OpenAI request timed out",
+			"provider request timed out",
 			"operation",
 			operation,
-			"status",
-			openAIUpstreamStatus(upstreamErr),
 		)
 		writeOpenAICompatibleError(
 			w,
@@ -317,13 +284,26 @@ func writeOpenAIUpstreamError(
 			"provider_timeout",
 			knownParam,
 		)
-	case errors.Is(err, openaiupstream.ErrUnavailable):
+	case errors.Is(err, routing.ErrNoAvailableChannel):
 		logger.Warn(
-			"OpenAI request is unavailable",
+			"provider has no available channel",
 			"operation",
 			operation,
-			"status",
-			openAIUpstreamStatus(upstreamErr),
+		)
+		writeOpenAICompatibleError(
+			w,
+			http.StatusServiceUnavailable,
+			"provider is unavailable",
+			"api_error",
+			"",
+			"provider_unavailable",
+			knownParam,
+		)
+	case errors.Is(err, routing.ErrUnavailable):
+		logger.Warn(
+			"provider request is unavailable",
+			"operation",
+			operation,
 		)
 		writeOpenAICompatibleError(
 			w,
@@ -334,13 +314,11 @@ func writeOpenAIUpstreamError(
 			"provider_unavailable",
 			knownParam,
 		)
-	case errors.Is(err, openaiupstream.ErrInvalidResponse):
+	case errors.Is(err, routing.ErrInvalidResponse):
 		logger.Warn(
-			"OpenAI returned an invalid response",
+			"provider returned an invalid response",
 			"operation",
 			operation,
-			"status",
-			openAIUpstreamStatus(upstreamErr),
 		)
 		writeOpenAICompatibleError(
 			w,
@@ -352,7 +330,7 @@ func writeOpenAIUpstreamError(
 			knownParam,
 		)
 	default:
-		logger.Error("OpenAI public request failed", "operation", operation)
+		logger.Error("model routing request failed", "operation", operation)
 		writeOpenAICompatibleError(
 			w,
 			http.StatusInternalServerError,
@@ -363,15 +341,6 @@ func writeOpenAIUpstreamError(
 			knownParam,
 		)
 	}
-}
-
-// openAIUpstreamStatus 返回可以安全记录的上游 HTTP 状态。
-func openAIUpstreamStatus(upstreamErr *openaiupstream.Error) int {
-	// 网络错误没有上游状态，统一记录为零。
-	if upstreamErr == nil {
-		return 0
-	}
-	return upstreamErr.StatusCode
 }
 
 // writeOpenAICompatibleError 写入 OpenAI 形状的脱敏公共错误对象。

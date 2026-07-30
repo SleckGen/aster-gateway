@@ -39,6 +39,34 @@ func (anthropicFailingReadCloser) Close() error {
 	return nil
 }
 
+// anthropicCancelingSuccessReadCloser 返回正文时同步取消父上下文。
+type anthropicCancelingSuccessReadCloser struct {
+	// cancel 终止当前测试请求上下文。
+	cancel context.CancelFunc
+	// body 是一次性返回的测试正文。
+	body []byte
+	// read 表示正文是否已经交付。
+	read bool
+}
+
+// Read 返回一次完整正文并触发父上下文取消。
+func (r *anthropicCancelingSuccessReadCloser) Read(destination []byte) (int, error) {
+	// 1. 已经交付正文后返回标准 EOF。
+	if r.read {
+		return 0, io.EOF
+	}
+	// 2. 取消与成功读取发生在同一边界，验证取消语义优先。
+	r.read = true
+	r.cancel()
+	return copy(destination, r.body), nil
+}
+
+// Close 模拟成功关闭已经取消的测试正文。
+func (*anthropicCancelingSuccessReadCloser) Close() error {
+	// 测试读取器没有外部资源需要释放。
+	return nil
+}
+
 // TestCreateChatCompletionSendsAnthropicRequest 验证认证头、路径、正文和响应转换。
 func TestCreateChatCompletionSendsAnthropicRequest(t *testing.T) {
 	// 1. 模拟上游严格检查固定 Anthropic 协议和禁止透传的请求头。
@@ -363,6 +391,80 @@ func TestCreateChatCompletionHandlesNilResponseAndCancellation(t *testing.T) {
 	}
 }
 
+// TestCreateChatCompletionPreservesCancellationAtSuccessBoundaries 验证成功响应不会掩盖父上下文取消。
+func TestCreateChatCompletionPreservesCancellationAtSuccessBoundaries(t *testing.T) {
+	// tests 覆盖 Do 返回成功响应和成功正文读取两个竞态边界。
+	tests := []struct {
+		// name 是子测试名称。
+		name string
+		// do 构造会在指定阶段取消父上下文的请求执行器。
+		do func(context.CancelFunc) anthropicDoerFunc
+	}{
+		{
+			name: "after response headers",
+			do: func(cancel context.CancelFunc) anthropicDoerFunc {
+				return func(*http.Request) (*http.Response, error) {
+					cancel()
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header: http.Header{
+							"Content-Type": []string{"application/json"},
+						},
+						Body: io.NopCloser(strings.NewReader(`{}`)),
+					}, nil
+				}
+			},
+		},
+		{
+			name: "during successful body read",
+			do: func(cancel context.CancelFunc) anthropicDoerFunc {
+				return func(*http.Request) (*http.Response, error) {
+					return &http.Response{
+						StatusCode: http.StatusOK,
+						Header: http.Header{
+							"Content-Type": []string{"application/json"},
+						},
+						Body: &anthropicCancelingSuccessReadCloser{
+							cancel: cancel,
+							body:   []byte(`{}`),
+						},
+					}, nil
+				}
+			},
+		},
+	}
+
+	// 逐项调用完整客户端入口，确保取消可以被 routing 层稳定识别。
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			ctx, cancel := context.WithCancel(context.Background())
+			t.Cleanup(cancel)
+			client, err := newClientWithDoer(
+				test.do(cancel),
+				"aster-gateway/test",
+				time.Now,
+			)
+			if err != nil {
+				t.Fatalf("NewClient() error = %v", err)
+			}
+			_, err = client.CreateChatCompletion(
+				ctx,
+				anthropicResolvedChannel(
+					"https://api.anthropic.example/v1",
+					"test-anthropic-api-key",
+				),
+				minimalChatRequest(),
+			)
+			if !errors.Is(err, context.Canceled) {
+				t.Fatalf(
+					"CreateChatCompletion() error = %v, want context.Canceled",
+					err,
+				)
+			}
+		})
+	}
+}
+
 // TestAnthropicHTTPClientRejectsRedirect 验证生产客户端不转发 API Key。
 func TestAnthropicHTTPClientRejectsRedirect(t *testing.T) {
 	// 1. 明文目标服务记录是否收到跨主机重定向请求或 Anthropic API Key。
@@ -494,6 +596,40 @@ func TestNewAnthropicClientRejectsInvalidDependencies(t *testing.T) {
 		if _, err := NewClient(http.DefaultClient, userAgent); err == nil {
 			t.Fatalf("NewClient(%q) error = nil", userAgent)
 		}
+	}
+}
+
+// TestNewAnthropicStreamingHTTPClientAvoidsBodyTimeout 验证生产流式传输不会继承普通请求总时限。
+func TestNewAnthropicStreamingHTTPClientAvoidsBodyTimeout(t *testing.T) {
+	// 1. 流式客户端只把配置时长应用于连接、TLS 和响应头阶段。
+	stageTimeout := 7 * time.Second
+	httpClient := NewStreamingHTTPClient(stageTimeout)
+	if httpClient.Timeout != 0 {
+		t.Fatalf("Timeout = %s, want 0", httpClient.Timeout)
+	}
+	transport, ok := httpClient.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		t.Fatalf("Transport = %T, want *http.Transport", httpClient.Transport)
+	}
+	if transport.TLSHandshakeTimeout != stageTimeout ||
+		transport.ResponseHeaderTimeout != stageTimeout {
+		t.Fatalf(
+			"stage timeouts = %s/%s, want %s",
+			transport.TLSHandshakeTimeout,
+			transport.ResponseHeaderTimeout,
+			stageTimeout,
+		)
+	}
+
+	// 2. 流式客户端仍然拒绝重定向，避免 x-api-key 离开原始渠道地址。
+	if httpClient.CheckRedirect == nil {
+		t.Fatal("CheckRedirect = nil")
+	}
+	if err := httpClient.CheckRedirect(
+		&http.Request{},
+		nil,
+	); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect() error = %v, want ErrUseLastResponse", err)
 	}
 }
 

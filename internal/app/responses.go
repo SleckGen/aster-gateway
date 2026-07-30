@@ -11,7 +11,7 @@ import (
 
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/httpx"
-	"aster-gateway/internal/provider"
+	"aster-gateway/internal/routing"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
@@ -23,8 +23,7 @@ func registerResponseRoutes(
 	mux *http.ServeMux,
 	logger *slog.Logger,
 	tokenService *apitoken.Service,
-	channelService *provider.Service,
-	openAIClient *openaiupstream.Client,
+	router *routing.Service,
 	streamWriteTimeout time.Duration,
 ) {
 	// 单一路由自行处理方法错误，以保持公共接口的 OpenAI 错误形状。
@@ -45,7 +44,7 @@ func registerResponseRoutes(
 		}
 
 		// 2. 关键依赖缺失时返回不暴露内部装配信息的固定错误。
-		if tokenService == nil || channelService == nil || openAIClient == nil {
+		if tokenService == nil || router == nil {
 			logger.Error("response dependencies are unavailable")
 			writeResponseError(
 				w,
@@ -146,35 +145,30 @@ func registerResponseRoutes(
 			return
 		}
 
-		// 6. 智能路由策略接入前只允许唯一启用的 OpenAI 渠道。
-		channel, err := channelService.ResolveSoleActive(r.Context(), provider.KindOpenAI)
-		if err != nil {
-			writeResponseChannelError(w, logger, err)
-			return
-		}
-
-		// 7. 流式请求进入语义事件转发分支并管理完整连接生命周期。
+		// 6. Responses 保持 OpenAI 专属，但由路由服务在同协议渠道间选择和故障转移。
 		if responseRequest.Streaming() {
 			relayResponseStream(
 				w,
 				r,
 				logger,
-				openAIClient,
-				channel,
+				router,
 				responseRequest,
 				streamWriteTimeout,
 			)
 			return
 		}
 
-		// 8. 非流式客户端替换 Authorization 并只执行一次完整上游请求。
-		response, err := openAIClient.CreateResponse(r.Context(), channel, responseRequest)
+		// 7. 非流式调用共享路由总预算，并只返回已经完整校验的成功响应。
+		response, err := router.CreateResponse(r.Context(), responseRequest)
 		if err != nil {
-			writeResponseUpstreamError(w, logger, err)
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				return
+			}
+			writeResponseRoutingError(w, logger, err)
 			return
 		}
 
-		// 9. 非流式响应已经完整缓冲和校验，可以安全提交 200。
+		// 8. 非流式响应已经完整缓冲和校验，可以安全提交 200。
 		httpx.WriteRawJSON(w, http.StatusOK, response)
 	})
 }
@@ -184,14 +178,13 @@ func relayResponseStream(
 	w http.ResponseWriter,
 	r *http.Request,
 	logger *slog.Logger,
-	openAIClient *openaiupstream.Client,
-	channel provider.ResolvedChannel,
+	router *routing.Service,
 	responseRequest openaiupstream.ResponseRequest,
 	streamWriteTimeout time.Duration,
 ) {
-	// 1. 使用闭包绑定已经验证的请求与唯一渠道，并打开固定 Responses 上游路径。
-	openStream := func(ctx context.Context) (*openaiupstream.EventStream, error) {
-		return openAIClient.CreateResponseStream(ctx, channel, responseRequest)
+	// 1. 使用闭包绑定已经验证的请求，并由路由服务打开选中的 Responses 上游。
+	openStream := func(ctx context.Context) (*routing.Stream, error) {
+		return router.CreateResponseStream(ctx, responseRequest)
 	}
 	// 2. 公共流程负责首事件提交边界、逐事件刷新、取消和脱敏结束日志。
 	relayOpenAIEventStream(
@@ -211,22 +204,10 @@ func writeResponseAuthenticationError(w http.ResponseWriter) {
 	writeOpenAIAuthenticationError(w, knownResponseErrorParam)
 }
 
-// writeResponseChannelError 把 Responses 唯一渠道选择错误映射为固定 503。
-func writeResponseChannelError(w http.ResponseWriter, logger *slog.Logger, err error) {
-	// 使用固定操作名复用公共渠道错误映射。
-	writeOpenAIChannelError(
-		w,
-		logger,
-		responseOperation,
-		err,
-		knownResponseErrorParam,
-	)
-}
-
-// writeResponseUpstreamError 把 Responses 上游失败映射为稳定公共错误。
-func writeResponseUpstreamError(w http.ResponseWriter, logger *slog.Logger, err error) {
-	// 使用固定操作名复用公共上游错误映射。
-	writeOpenAIUpstreamError(
+// writeResponseRoutingError 把 Responses 路由失败映射为稳定公共错误。
+func writeResponseRoutingError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	// 1. 使用固定操作名复用公共路由错误映射。
+	writeOpenAIRoutingError(
 		w,
 		logger,
 		responseOperation,

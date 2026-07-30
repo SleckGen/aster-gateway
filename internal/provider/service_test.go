@@ -3,6 +3,7 @@ package provider
 import (
 	"context"
 	"errors"
+	"sort"
 	"strings"
 	"testing"
 	"time"
@@ -20,6 +21,10 @@ type memoryStore struct {
 type openTrackingProtector struct {
 	// openCalls 统计 Open 方法被调用的次数。
 	openCalls int
+	// openErr 是 Open 方法需要返回的可选测试错误。
+	openErr error
+	// emptyResult 表示 Open 应模拟错误地返回空明文和 nil 错误。
+	emptyResult bool
 }
 
 // Seal 返回仅用于协议守卫测试的固定密文。
@@ -32,6 +37,13 @@ func (p *openTrackingProtector) Seal(_, _ string) (string, error) {
 func (p *openTrackingProtector) Open(_, _ string) (string, error) {
 	// 1. 增加调用计数，供测试确认协议不匹配时不会触达解密边界。
 	p.openCalls++
+	// 2. 显式错误用于验证凭据不可用分类和底层原因链。
+	if p.openErr != nil {
+		return "", p.openErr
+	}
+	if p.emptyResult {
+		return "", nil
+	}
 	return "opened-test-credential", nil
 }
 
@@ -94,6 +106,30 @@ func (s *memoryStore) SoleActiveProviderChannel(_ context.Context, kind Kind) (C
 	}
 }
 
+// ListActiveRouteCandidates 返回指定服务商的启用渠道并按路由顺序排序。
+func (s *memoryStore) ListActiveRouteCandidates(_ context.Context, kind Kind) ([]RouteCandidate, error) {
+	// 1. 只复制路由选择需要的非敏感字段。
+	candidates := make([]RouteCandidate, 0)
+	for _, channel := range s.channels {
+		if channel.Provider == kind && channel.Status == StatusActive {
+			candidates = append(candidates, RouteCandidate{
+				ID:       channel.ID,
+				Provider: channel.Provider,
+				Priority: channel.Priority,
+				Weight:   channel.Weight,
+			})
+		}
+	}
+	// 2. 与 SQL 仓储保持优先级和 ID 的确定性顺序。
+	sort.Slice(candidates, func(left int, right int) bool {
+		if candidates[left].Priority != candidates[right].Priority {
+			return candidates[left].Priority < candidates[right].Priority
+		}
+		return candidates[left].ID < candidates[right].ID
+	})
+	return candidates, nil
+}
+
 // UpdateProviderChannelStatus 更新测试渠道状态。
 func (s *memoryStore) UpdateProviderChannelStatus(_ context.Context, id string, status Status) (Channel, error) {
 	// 复用查询语义区分不存在渠道。
@@ -117,6 +153,24 @@ func (s *memoryStore) UpdateProviderChannelCredential(_ context.Context, id, enc
 	channel.CredentialConfigured = encrypted != ""
 	s.channels[id] = channel
 	return nil
+}
+
+// UpdateProviderChannelRouting 原子替换测试渠道的完整路由配置。
+func (s *memoryStore) UpdateProviderChannelRouting(
+	_ context.Context,
+	id string,
+	priority int,
+	weight int,
+) (Channel, error) {
+	// 只修改已经存在渠道的两个路由字段。
+	channel, ok := s.channels[id]
+	if !ok {
+		return Channel{}, ErrChannelNotFound
+	}
+	channel.Priority = priority
+	channel.Weight = weight
+	s.channels[id] = channel
+	return channel, nil
 }
 
 // TestServiceCredentialLifecycle 验证创建、启用、解析和凭据轮换完整流程。
@@ -149,6 +203,8 @@ func TestServiceCredentialLifecycle(t *testing.T) {
 	if created.Status != StatusDisabled ||
 		created.Name != "OpenAI primary" ||
 		created.BaseURL != "https://api.openai.com/v1" ||
+		created.Priority != defaultRoutingPriority ||
+		created.Weight != defaultRoutingWeight ||
 		strings.Contains(stored.EncryptedCredential, first) {
 		t.Fatalf("unsafe created channel: %+v", created)
 	}
@@ -180,6 +236,99 @@ func TestServiceCredentialLifecycle(t *testing.T) {
 		resolved.Credential != second ||
 		store.channels[created.ID].EncryptedCredential == oldEnvelope {
 		t.Fatalf("rotated Resolve() = %+v, %v", resolved.Channel, err)
+	}
+}
+
+// TestServiceRoutingConfiguration 验证自定义路由字段、候选过滤和原子更新。
+func TestServiceRoutingConfiguration(t *testing.T) {
+	// 1. 创建真实凭据保护器和空内存仓储。
+	protector, err := credential.New([]byte("0123456789abcdef0123456789abcdef"), nil)
+	if err != nil {
+		t.Fatalf("credential.New() error = %v", err)
+	}
+	store := &memoryStore{channels: make(map[string]Channel)}
+	service, err := NewService(store, protector)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	// 2. 显式零优先级和自定义权重必须在创建后保持原值。
+	priority := 0
+	weight := 250
+	created, err := service.Create(context.Background(), CreateInput{
+		Name:       "OpenAI routed",
+		Provider:   KindOpenAI,
+		BaseURL:    "https://api.openai.com/v1",
+		Credential: "test-provider-routing-secret",
+		Status:     StatusActive,
+		Priority:   &priority,
+		Weight:     &weight,
+	})
+	if err != nil {
+		t.Fatalf("Create() error = %v", err)
+	}
+	if created.Priority != priority || created.Weight != weight {
+		t.Fatalf("created routing = %d/%d", created.Priority, created.Weight)
+	}
+	encrypted := store.channels[created.ID].EncryptedCredential
+
+	// 3. 其他服务商的启用渠道不得进入 OpenAI 候选集合。
+	if _, err := service.Create(context.Background(), CreateInput{
+		Name:       "Anthropic routed",
+		Provider:   KindAnthropic,
+		BaseURL:    "https://api.anthropic.com/v1",
+		Credential: "test-anthropic-routing-secret",
+		Status:     StatusActive,
+	}); err != nil {
+		t.Fatalf("create Anthropic channel: %v", err)
+	}
+	candidates, err := service.RouteCandidates(context.Background(), KindOpenAI)
+	if err != nil ||
+		len(candidates) != 1 ||
+		candidates[0].ID != created.ID ||
+		candidates[0].Provider != KindOpenAI ||
+		candidates[0].Priority != priority ||
+		candidates[0].Weight != weight {
+		t.Fatalf("RouteCandidates() = %+v, %v", candidates, err)
+	}
+
+	// 4. 完整路由配置更新不得改变渠道密文或其他公开字段。
+	updated, err := service.SetRouting(context.Background(), created.ID, 20, 300)
+	if err != nil {
+		t.Fatalf("SetRouting() error = %v", err)
+	}
+	if updated.Priority != 20 ||
+		updated.Weight != 300 ||
+		updated.Name != created.Name ||
+		updated.Status != created.Status ||
+		store.channels[created.ID].EncryptedCredential != encrypted {
+		t.Fatalf("updated channel = %+v", updated)
+	}
+
+	// 5. 非法标识、优先级、权重和服务商使用稳定错误。
+	if _, err := service.SetRouting(context.Background(), "invalid", 20, 300); !errors.Is(err, ErrChannelNotFound) {
+		t.Fatalf("invalid ID SetRouting() error = %v", err)
+	}
+	for _, routing := range [][2]int{{-1, 100}, {1001, 100}, {100, 0}, {100, 1001}} {
+		if _, err := service.SetRouting(
+			context.Background(),
+			created.ID,
+			routing[0],
+			routing[1],
+		); err == nil {
+			t.Fatalf("SetRouting(%d, %d) error = nil", routing[0], routing[1])
+		}
+	}
+	if _, err := service.RouteCandidates(context.Background(), Kind("unknown")); !errors.Is(err, ErrNoActiveChannel) {
+		t.Fatalf("invalid kind RouteCandidates() error = %v", err)
+	}
+
+	// 6. 仓储返回非法路由值时必须整体失败，不能静默丢弃候选。
+	corrupted := store.channels[created.ID]
+	corrupted.Weight = 0
+	store.channels[created.ID] = corrupted
+	if _, err := service.RouteCandidates(context.Background(), KindOpenAI); err == nil {
+		t.Fatal("corrupted RouteCandidates() error = nil")
 	}
 }
 
@@ -319,6 +468,85 @@ func TestServiceRejectsGeminiBeforeCredentialDecryption(t *testing.T) {
 	}
 }
 
+// TestServiceClassifiesCredentialDecryptionFailure 验证解密失败保留稳定分类和内部原因。
+func TestServiceClassifiesCredentialDecryptionFailure(t *testing.T) {
+	// 1. 预置启用渠道，并让测试保护器返回真实凭据信封分类错误。
+	channelID := "00112233445566778899aabbccddeeff"
+	encrypted := "sensitive-invalid-envelope"
+	store := &memoryStore{channels: map[string]Channel{
+		channelID: {
+			ID:                  channelID,
+			Name:                "Unavailable credential",
+			Provider:            KindOpenAI,
+			BaseURL:             "https://api.openai.com/v1",
+			EncryptedCredential: encrypted,
+			Status:              StatusActive,
+			Priority:            defaultRoutingPriority,
+			Weight:              defaultRoutingWeight,
+		},
+	}}
+	protector := &openTrackingProtector{openErr: credential.ErrInvalidEnvelope}
+	service, err := NewService(store, protector)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	// 2. 解析失败必须同时匹配渠道级哨兵和底层凭据信封原因。
+	resolved, err := service.ResolveForKind(context.Background(), channelID, KindOpenAI)
+	if !errors.Is(err, ErrCredentialUnavailable) ||
+		!errors.Is(err, credential.ErrInvalidEnvelope) {
+		t.Fatalf("ResolveForKind() = %+v, %v", resolved, err)
+	}
+	if resolved.Credential != "" || protector.openCalls != 1 {
+		t.Fatalf("resolved credential = %q, Open() calls = %d", resolved.Credential, protector.openCalls)
+	}
+
+	// 3. 错误文本不得包含认证密文或其他渠道敏感值。
+	if strings.Contains(err.Error(), encrypted) {
+		t.Fatalf("credential error exposed encrypted value: %v", err)
+	}
+}
+
+// TestServiceRejectsEmptyDecryptedCredential 验证异常保护器不能把空明文伪装为可用凭据。
+func TestServiceRejectsEmptyDecryptedCredential(t *testing.T) {
+	// 1. 预置一个启用渠道，并模拟保护器返回空明文但不报告底层错误。
+	channelID := "00112233445566778899aabbccddeeff"
+	store := &memoryStore{channels: map[string]Channel{
+		channelID: {
+			ID:                  channelID,
+			Name:                "Empty credential",
+			Provider:            KindOpenAI,
+			BaseURL:             "https://api.openai.com/v1",
+			EncryptedCredential: "sealed-test-credential",
+			Status:              StatusActive,
+			Priority:            defaultRoutingPriority,
+			Weight:              defaultRoutingWeight,
+		},
+	}}
+	protector := &openTrackingProtector{emptyResult: true}
+	service, err := NewService(store, protector)
+	if err != nil {
+		t.Fatalf("NewService() error = %v", err)
+	}
+
+	// 2. 空明文必须收敛为稳定凭据不可用分类，且不能离开服务边界。
+	resolved, err := service.ResolveForKind(
+		context.Background(),
+		channelID,
+		KindOpenAI,
+	)
+	if !errors.Is(err, ErrCredentialUnavailable) {
+		t.Fatalf("ResolveForKind() = %+v, %v", resolved, err)
+	}
+	if resolved.Credential != "" || protector.openCalls != 1 {
+		t.Fatalf(
+			"resolved credential = %q, Open() calls = %d",
+			resolved.Credential,
+			protector.openCalls,
+		)
+	}
+}
+
 // TestServiceResolveSoleActiveRejectsMissingAndAmbiguousChannels 验证确定性渠道选择边界。
 func TestServiceResolveSoleActiveRejectsMissingAndAmbiguousChannels(t *testing.T) {
 	// Arrange：创建真实凭据保护器和空内存仓储。
@@ -399,6 +627,10 @@ func TestServiceRejectsInvalidCreateInput(t *testing.T) {
 		{name: "short credential", mutate: func(input *CreateInput) { input.Credential = "short" }},
 		{name: "credential whitespace", mutate: func(input *CreateInput) { input.Credential = " test-provider-secret " }},
 		{name: "status", mutate: func(input *CreateInput) { input.Status = "unknown" }},
+		{name: "negative priority", mutate: func(input *CreateInput) { value := -1; input.Priority = &value }},
+		{name: "priority too large", mutate: func(input *CreateInput) { value := 1001; input.Priority = &value }},
+		{name: "zero weight", mutate: func(input *CreateInput) { value := 0; input.Weight = &value }},
+		{name: "weight too large", mutate: func(input *CreateInput) { value := 1001; input.Weight = &value }},
 	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {

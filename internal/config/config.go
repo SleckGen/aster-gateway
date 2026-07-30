@@ -42,6 +42,8 @@ type Config struct {
 	Security Security
 	// Upstream 保存模型服务商 HTTP 调用配置。
 	Upstream Upstream
+	// Routing 保存多渠道选择、故障转移和熔断配置。
+	Routing Routing
 }
 
 // App 描述应用名称、版本和环境。
@@ -118,6 +120,20 @@ type Upstream struct {
 	StreamIdleTimeout time.Duration
 	// StreamMaxDuration 限制单次 SSE 流的完整生命周期。
 	StreamMaxDuration time.Duration
+}
+
+// Routing 描述多渠道路由和内存熔断器的运行边界。
+type Routing struct {
+	// MaxAttempts 限制单个下游请求实际发起的上游调用次数。
+	MaxAttempts int
+	// TotalTimeout 限制候选选择和首事件提交前的完整故障转移时长。
+	TotalTimeout time.Duration
+	// FailureThreshold 是普通渠道健康故障触发熔断的连续次数。
+	FailureThreshold int
+	// OpenDuration 是普通故障或认证失败后的熔断时长。
+	OpenDuration time.Duration
+	// RateLimitDuration 是渠道受到上游限流后的独立冷却时长。
+	RateLimitDuration time.Duration
 }
 
 // FromEnv 从当前进程环境变量加载并校验配置。
@@ -223,6 +239,16 @@ func Load(lookup LookupFunc) (Config, error) {
 			StreamIdleTimeout: durationValue("PROVIDER_STREAM_IDLE_TIMEOUT", time.Minute),
 			StreamMaxDuration: durationValue("PROVIDER_STREAM_MAX_DURATION", 10*time.Minute),
 		},
+		Routing: Routing{
+			MaxAttempts:      intValue("ROUTING_MAX_ATTEMPTS", 2),
+			TotalTimeout:     durationValue("ROUTING_TOTAL_TIMEOUT", 25*time.Second),
+			FailureThreshold: intValue("ROUTING_FAILURE_THRESHOLD", 3),
+			OpenDuration:     durationValue("ROUTING_OPEN_DURATION", 30*time.Second),
+			RateLimitDuration: durationValue(
+				"ROUTING_RATE_LIMIT_DURATION",
+				10*time.Second,
+			),
+		},
 	}
 
 	// 3. 校验应用身份和运行环境枚举。
@@ -276,7 +302,33 @@ func Load(lookup LookupFunc) (Config, error) {
 			"PROVIDER_STREAM_MAX_DURATION must not be shorter than PROVIDER_STREAM_IDLE_TIMEOUT",
 		)
 	}
-	// 5. 校验认证密钥、令牌有效期和密码哈希强度。
+	// 5. 校验路由尝试次数、总预算和熔断冷却边界。
+	if cfg.Routing.MaxAttempts < 1 || cfg.Routing.MaxAttempts > 5 {
+		issues = append(issues, "ROUTING_MAX_ATTEMPTS must be between 1 and 5")
+	}
+	if cfg.Routing.TotalTimeout < time.Second || cfg.Routing.TotalTimeout > 5*time.Minute {
+		issues = append(issues, "ROUTING_TOTAL_TIMEOUT must be between 1s and 5m")
+	}
+	if cfg.Routing.TotalTimeout < cfg.Upstream.RequestTimeout {
+		issues = append(
+			issues,
+			"ROUTING_TOTAL_TIMEOUT must not be shorter than PROVIDER_REQUEST_TIMEOUT",
+		)
+	}
+	if cfg.Routing.FailureThreshold < 1 || cfg.Routing.FailureThreshold > 20 {
+		issues = append(issues, "ROUTING_FAILURE_THRESHOLD must be between 1 and 20")
+	}
+	if cfg.Routing.OpenDuration < time.Second || cfg.Routing.OpenDuration > 10*time.Minute {
+		issues = append(issues, "ROUTING_OPEN_DURATION must be between 1s and 10m")
+	}
+	if cfg.Routing.RateLimitDuration < time.Second ||
+		cfg.Routing.RateLimitDuration > 10*time.Minute {
+		issues = append(
+			issues,
+			"ROUTING_RATE_LIMIT_DURATION must be between 1s and 10m",
+		)
+	}
+	// 6. 校验认证密钥、令牌有效期和密码哈希强度。
 	if cfg.Auth.Issuer == "" {
 		issues = append(issues, "AUTH_ISSUER must not be empty")
 	}
@@ -297,7 +349,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	hasBootstrapEmail := cfg.Auth.BootstrapAdminEmail != ""
 	hasBootstrapPassword := cfg.Auth.BootstrapAdminPassword != ""
-	// 6. 管理员引导邮箱和密码必须成对出现，并分别满足格式要求。
+	// 7. 管理员引导邮箱和密码必须成对出现，并分别满足格式要求。
 	if hasBootstrapEmail != hasBootstrapPassword {
 		issues = append(issues, "AUTH_BOOTSTRAP_ADMIN_EMAIL and AUTH_BOOTSTRAP_ADMIN_PASSWORD must be configured together")
 	}
@@ -316,10 +368,10 @@ func Load(lookup LookupFunc) (Config, error) {
 		}
 	}
 	if len(issues) > 0 {
-		// 7. 任何问题都会阻止启动，并通过单个错误一次性返回。
+		// 8. 任何问题都会阻止启动，并通过单个错误一次性返回。
 		return Config{}, &ValidationError{Issues: issues}
 	}
-	// 8. 只有完全合法的配置才会交给应用启动流程。
+	// 9. 只有完全合法的配置才会交给应用启动流程。
 	return cfg, nil
 }
 

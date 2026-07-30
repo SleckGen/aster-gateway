@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及经过独立转换测试的 Anthropic Messages 与 Gemini GenerateContent 内部适配器。Anthropic 和 Gemini 适配器尚未接入公开接口的生产选路；智能路由和额度管理将在后续能力设计完成后逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；用量结算与额度管理将在后续能力设计完成后逐步实现。
 
 ## 项目结构
 
@@ -14,6 +14,7 @@ internal/config/  环境配置加载与校验
 internal/credential/ 上游凭据认证加密
 internal/logging/ JSON 结构化日志
 internal/modelapi/ 供应商无关的模型请求规范化
+internal/routing/ 多渠道选择、故障转移与熔断
 internal/httpx/   HTTP JSON 响应工具
 internal/identity/ 用户、密码、JWT 与认证服务
 internal/provider/ 服务商渠道领域
@@ -69,9 +70,14 @@ curl http://127.0.0.1:8080/readyz
 | `AUTH_BOOTSTRAP_ADMIN_EMAIL` | 空 | 首位管理员邮箱，必须与密码同时配置 |
 | `AUTH_BOOTSTRAP_ADMIN_PASSWORD` | 空 | 首位管理员密码，长度 12 到 72 字节 |
 | `PROVIDER_CREDENTIAL_KEY` | 开发环境专用值 | 标准 Base64 编码的 32 字节上游凭据主密钥，生产环境必须显式配置 |
-| `PROVIDER_REQUEST_TIMEOUT` | `15s` | 模型发现和非流式请求的总超时，也是流式连接、请求上传与响应头返回的完整打开时限；允许 1 秒到 2 分钟 |
+| `PROVIDER_REQUEST_TIMEOUT` | `15s` | 单次模型发现或非流式上游调用的超时，也是单次流式连接、请求上传与响应头返回的完整打开时限；允许 1 秒到 2 分钟 |
 | `PROVIDER_STREAM_IDLE_TIMEOUT` | `60s` | 两个完整 SSE 事件之间的最大等待时间，允许 1 秒到 5 分钟 |
 | `PROVIDER_STREAM_MAX_DURATION` | `10m` | 单次 SSE 流的最大时长，允许 1 秒到 30 分钟且不得短于空闲超时 |
+| `ROUTING_MAX_ATTEMPTS` | `2` | 单个下游请求最多实际调用的不同渠道数，允许 1 到 5；设为 1 可关闭自动故障转移 |
+| `ROUTING_TOTAL_TIMEOUT` | `25s` | 候选选择和提交前故障转移的总预算，允许 1 秒到 5 分钟且不得短于单次上游超时 |
+| `ROUTING_FAILURE_THRESHOLD` | `3` | 普通渠道健康故障触发熔断前允许的连续失败次数，允许 1 到 20 |
+| `ROUTING_OPEN_DURATION` | `30s` | 普通故障或认证失败后的渠道熔断时长，允许 1 秒到 10 分钟 |
+| `ROUTING_RATE_LIMIT_DURATION` | `10s` | 渠道受到上游限流后的独立冷却时长，允许 1 秒到 10 分钟 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
 
@@ -118,13 +124,14 @@ docker run --rm -p 8080:8080 \
 | `POST` | `/api/v1/admin/channels` | `admin` | 创建渠道并加密保存凭据 |
 | `PATCH` | `/api/v1/admin/channels/{id}/status` | `admin` | 启用或禁用渠道 |
 | `PUT` | `/api/v1/admin/channels/{id}/credential` | `admin` | 轮换渠道加密凭据 |
+| `PUT` | `/api/v1/admin/channels/{id}/routing` | `admin` | 原子更新渠道优先级和权重 |
 | `GET` | `/api/v1/admin/channels/{id}/models` | `admin` | 实时发现启用渠道可访问的 OpenAI 模型 |
 
 受保护接口使用 `Authorization: Bearer <access_token>`。访问令牌是短期 JWT；服务会在每次请求中重新确认数据库用户仍处于启用状态。
 
 下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口只返回公开前缀、状态、过期时间和使用时间。请在创建后立即把完整令牌保存到安全的密钥管理系统。
 
-服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。当前可保存 `openai`、`anthropic` 和 `gemini` 三类渠道；新渠道默认禁用，管理员确认配置后才能显式启用。
+服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。当前可保存 `openai`、`anthropic` 和 `gemini` 三类渠道；新渠道默认禁用，管理员确认配置后才能显式启用。渠道 `priority` 允许 `0..1000` 且数值越小越优先，`weight` 允许 `1..1000` 并决定同优先级渠道的相对首选概率；两者默认均为 `100`。
 
 当前模型发现仅支持启用的 `openai` 渠道，并通过官方 `GET /models` 实时读取结果。请求使用 Bearer API Key、受配置超时限制并拒绝重定向；返回模型以当前渠道凭据实际可访问的集合为准，不硬编码“最新模型”。模型发现结果不会写入数据库。`anthropic` 和 `gemini` 渠道调用该接口时，会在解密凭据前返回明确的能力不支持错误。
 
@@ -135,7 +142,9 @@ docker run --rm -p 8080:8080 \
 | `POST` | `/v1/chat/completions` | 下游 API Token | 转发非流式或 SSE 流式 OpenAI Chat Completions 请求 |
 | `POST` | `/v1/responses` | 下游 API Token | 转发非流式或语义化 SSE 流式 OpenAI Responses 请求 |
 
-调用方使用创建时一次性返回的 `ag_...` 令牌作为 Bearer API Key。为了在路由策略尚未启用时保持结果确定，数据库中必须恰好存在一个状态为 `active` 的 `openai` 渠道；没有启用渠道或同时启用了多个渠道都会返回 `503 provider_unavailable`，服务不会静默选择任意渠道。
+调用方使用创建时一次性返回的 `ag_...` 令牌作为 Bearer API Key。Chat Completions 通过模型名前缀显式确定服务商：没有保留前缀的模型使用 OpenAI，`anthropic/<model>` 使用 Anthropic，`gemini/<model>` 使用 Gemini；发送给 Anthropic 或 Gemini 前会移除前缀。其他包含 `/` 的模型名仍按原值发送给 OpenAI，以兼容自定义 OpenAI 协议服务。Responses 始终保持 OpenAI 专属。
+
+路由只在已经确定的同一服务商协议内比较渠道，不会把一个模型名跨协议盲目重试。系统先选择数值最小的可用 `priority`，再按 `weight` 从同优先级渠道中抽取；当前优先级没有可用渠道或调用失败后，才会考虑下一优先级。没有可用渠道或所有渠道均处于熔断、限流冷却状态时返回 `503 provider_unavailable`。
 
 ```bash
 curl http://127.0.0.1:8080/v1/chat/completions \
@@ -206,17 +215,22 @@ curl -N http://127.0.0.1:8080/v1/responses \
 当前转发契约：
 
 - `stream` 省略或设为 `false` 时返回完整 JSON；设为 `true` 时返回 `text/event-stream`。
+- 没有保留模型前缀的 Chat Completions 请求保留最低校验后的 OpenAI 原始 JSON；Anthropic 与 Gemini 请求使用严格的供应商无关模型规范化和协议转换。
 - Chat Completions 保留 `chat.completion.chunk`、最终用量块和 `data: [DONE]`；Responses 保留带 `type` 的语义事件，不使用 `[DONE]`。
 - `stream_options` 只允许用于流式请求。Chat Completions 校验 `include_usage` 和 `include_obfuscation`；Responses 校验 `include_obfuscation`，未知扩展字段保持透明。
 - 两个接口的请求体和非流式成功响应上限均为 16 MiB。Chat Completions 单个 SSE 事件上限为 2 MiB；Responses 最终事件可能携带完整对象，因此单事件上限为 16 MiB。
-- `input`、`messages`、`tools`、`tool_choice`、多模态内容、结构化输出、状态引用和其他官方扩展字段以原始 JSON 语义转发。
+- OpenAI 路径中的 `input`、`messages`、`tools`、`tool_choice`、多模态内容、结构化输出、状态引用和其他官方扩展字段以原始 JSON 语义转发；Anthropic 与 Gemini 路径只接受能够由当前规范化层无损转换的字段。
 - 网关不执行工具、不下载媒体，也不把请求正文、SSE 事件或模型输出写入日志。
 - 非流式成功响应经过最低 `chat.completion` 或 `response` 对象契约校验后完整返回，未知字段不会因固定 DTO 被删除。
 - SSE 只按完整事件写入并立即刷新；整段流不会完整缓冲、写入磁盘或记录到日志。
 - 客户端断开会取消对应上游请求。流式响应分别限制完整打开阶段、事件空闲时间、整段最大时长和每个下游事件写入时间。
 - 首事件提交前的上游错误仍返回 OpenAI 形状 JSON；提交 200 后的超时或异常只结束 SSE，不会把 JSON 错误混入事件流。
-- 每个请求最多调用上游一次；非流式和流式请求都不会自动重试，避免重复生成和重复计费。
+- 非流式请求以及 SSE 首事件提交前的可切换错误，最多调用 `ROUTING_MAX_ATTEMPTS` 个不同渠道；同一请求不会重复调用同一渠道，首个 SSE 字节提交后永不切换。
 - 成功与错误响应都设置 `Cache-Control: no-store`。
+
+生成请求的传输失败无法证明上游尚未开始处理。切换到其他渠道可能产生重复生成、重复工具调用或重复计费；对该风险不可接受时，应把 `ROUTING_MAX_ATTEMPTS` 设置为 `1`。熔断状态、连续失败次数和限流冷却仅保存在当前进程内存中，服务重启后清空，也不会在多个实例之间共享。
+
+普通健康失败达到阈值、认证失败或限流会暂时排除对应渠道。冷却结束后只允许一个 half-open 探针；流式探针会保持独占直到收到合法终止事件或被关闭，因此只有一个渠道且探针生成时间较长时，其他请求可能暂时得到 `503`。这是为了避免并发探针再次压垮尚未确认恢复的渠道。
 
 OpenAI 官方说明 Responses 默认会存储。Aster Gateway 不会静默插入或改写 `store`；需要无状态调用时请显式设置 `"store": false`。
 
@@ -228,7 +242,7 @@ OpenAI 官方说明 Responses 默认会存储。Aster Gateway 不会静默插入
 | `400` | `invalid_request` / `invalid_type` / `unsupported_value` | 请求字段不合法或流式选项与请求模式不匹配 |
 | `413` | `request_too_large` | 请求正文超过 16 MiB |
 | `409` | `provider_operation_unsupported` | 当前渠道协议不支持所请求的管理操作 |
-| `503` | `provider_unavailable` | 没有唯一启用的 OpenAI 渠道 |
+| `503` | `provider_unavailable` | 没有可用渠道，或候选均处于熔断或限流冷却状态 |
 | `400` | `provider_rejected_request` | 上游拒绝模型或调用参数 |
 | `429` | `provider_rate_limited` | 上游触发限流 |
 | `502` | `provider_authentication_failed` / `provider_unavailable` | 上游凭据或服务异常 |
@@ -280,12 +294,13 @@ make check
 - 服务商渠道创建、列表、启停和凭据轮换。
 - 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
 - OpenAI 官方 API Key 鉴权和实时模型发现。
-- Anthropic Messages 请求、非流式响应和 SSE 事件的内部双向适配及安全上游客户端。
-- Gemini GenerateContent 请求、非流式响应和 SSE 事件的内部双向适配及安全上游客户端。
+- Anthropic Messages 请求、非流式响应和 SSE 事件的双向适配及安全上游客户端。
+- Gemini GenerateContent 请求、非流式响应和 SSE 事件的双向适配及安全上游客户端。
 - 上游超时、限流、认证、不可用及异常响应的稳定错误映射。
 - 使用下游 API Token 的 Chat Completions 与 Responses 公共接口，均支持非流式和 SSE 流式调用。
-- 工具调用、多模态内容、结构化输出和未来 JSON 字段透明转发。
-- 唯一启用渠道的确定性选择和上下游 Bearer 凭据隔离。
+- OpenAI 路径透明转发兼容字段，Anthropic 与 Gemini 路径严格转换工具调用和受支持的多模态内容。
+- 同协议优先级、加权选择、提交前故障转移和并发安全的内存熔断。
+- 上下游凭据隔离，以及只对实际选中渠道进行凭据解密。
 - 请求、非流式响应与 SSE 单事件大小限制，以及 OpenAI 形状错误响应。
 - SSE 完整事件校验与逐事件刷新；Chat Completions 支持 `[DONE]` 及最终用量块，Responses 支持语义化终止事件。
 - 客户端断开取消、流空闲超时、最大时长和逐事件写截止时间。

@@ -25,6 +25,10 @@ type createProviderChannelRequest struct {
 	Credential string `json:"credential"`
 	// Status 是可选初始状态，空值默认为禁用。
 	Status provider.Status `json:"status"`
+	// Priority 是可选路由优先级；省略时使用领域默认值。
+	Priority *int `json:"priority"`
+	// Weight 是可选相对路由权重；省略时使用领域默认值。
+	Weight *int `json:"weight"`
 }
 
 // providerChannelsResponse 包装公开渠道列表。
@@ -45,6 +49,14 @@ type providerModelsResponse struct {
 type updateProviderChannelStatusRequest struct {
 	// Status 是目标启用或禁用状态。
 	Status provider.Status `json:"status"`
+}
+
+// updateProviderChannelRoutingRequest 是管理员完整替换渠道路由配置的请求。
+type updateProviderChannelRoutingRequest struct {
+	// Priority 是必填路由优先级。
+	Priority *int `json:"priority"`
+	// Weight 是必填相对路由权重。
+	Weight *int `json:"weight"`
 }
 
 // rotateProviderCredentialRequest 是管理员轮换上游凭据的请求。
@@ -97,6 +109,8 @@ func registerProviderChannelRoutes(
 					BaseURL:    request.BaseURL,
 					Credential: request.Credential,
 					Status:     request.Status,
+					Priority:   request.Priority,
+					Weight:     request.Weight,
 				})
 				if err != nil {
 					writeProviderChannelError(w, logger, err)
@@ -172,6 +186,38 @@ func registerProviderChannelRoutes(
 					writeProviderChannelError(w, logger, err)
 					return
 				}
+				httpx.WriteJSON(w, http.StatusOK, channel)
+				return
+			}
+			// routing 使用 PUT 一次性原子替换优先级和权重。
+			if parts[1] == "routing" {
+				if r.Method != http.MethodPut {
+					w.Header().Set("Allow", http.MethodPut)
+					httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+					return
+				}
+				// 1. 指针字段用于区分必填零优先级与字段缺失。
+				var request updateProviderChannelRoutingRequest
+				if err := httpx.DecodeJSON(w, r, &request); err != nil {
+					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+					return
+				}
+				if request.Priority == nil || request.Weight == nil {
+					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "priority and weight are required"))
+					return
+				}
+				// 2. 服务层统一校验范围，仓储层使用单条语句写入两个字段。
+				channel, err := channelService.SetRouting(
+					r.Context(),
+					parts[0],
+					*request.Priority,
+					*request.Weight,
+				)
+				if err != nil {
+					writeProviderChannelError(w, logger, err)
+					return
+				}
+				// 3. 响应只返回包含新路由配置的公开渠道实体。
 				httpx.WriteJSON(w, http.StatusOK, channel)
 				return
 			}

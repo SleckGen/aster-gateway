@@ -147,10 +147,13 @@ func (c *Client) CreateResponse(
 	// 3. 只发送一次请求，避免自动重试造成重复生成、工具调用或计费。
 	response, err := c.httpClient.Do(upstreamRequest)
 	if err != nil {
-		if isTimeout(ctx, err) {
-			return nil, &Error{Kind: ErrTimeout}
+		return nil, classifyRequestError(ctx, err)
+	}
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
 		}
-		return nil, &Error{Kind: ErrUnavailable}
+		return nil, contextErr
 	}
 	defer response.Body.Close()
 
@@ -162,7 +165,10 @@ func (c *Client) CreateResponse(
 	// 5. 完整缓冲受限成功正文并验证最低 Response 对象契约。
 	body, err := readLimited(response.Body, maxResponseResponseBytes)
 	if err != nil {
-		return nil, &Error{Kind: classifyBodyReadError(ctx, err)}
+		return nil, classifyBodyReadError(ctx, err)
+	}
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		return nil, contextErr
 	}
 	if err := validateResponseObject(body); err != nil {
 		return nil, &Error{Kind: ErrInvalidResponse}

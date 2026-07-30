@@ -11,7 +11,8 @@ import (
 
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/httpx"
-	"aster-gateway/internal/provider"
+	"aster-gateway/internal/modelapi"
+	"aster-gateway/internal/routing"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
@@ -26,8 +27,7 @@ func registerChatCompletionRoutes(
 	mux *http.ServeMux,
 	logger *slog.Logger,
 	tokenService *apitoken.Service,
-	channelService *provider.Service,
-	openAIClient *openaiupstream.Client,
+	router *routing.Service,
 	streamWriteTimeout time.Duration,
 ) {
 	// 单一路由自行处理方法错误，以保持公共模型接口的 OpenAI 错误形状。
@@ -48,7 +48,7 @@ func registerChatCompletionRoutes(
 		}
 
 		// 2. 关键依赖缺失时返回脱敏服务错误。
-		if tokenService == nil || channelService == nil || openAIClient == nil {
+		if tokenService == nil || router == nil {
 			logger.Error("chat completion dependencies are unavailable")
 			writeChatCompletionError(
 				w,
@@ -123,7 +123,7 @@ func registerChatCompletionRoutes(
 			)
 			return
 		}
-		chatRequest, err := openaiupstream.ParseChatCompletionRequest(body)
+		chatRequest, err := routing.ParseChatRequest(body)
 		if err != nil {
 			var validationErr *openaiupstream.ChatCompletionValidationError
 			if errors.As(err, &validationErr) {
@@ -135,6 +135,23 @@ func registerChatCompletionRoutes(
 					validationErr.Param,
 					validationErr.Code,
 				)
+				return
+			}
+			var conversionErr *modelapi.ConversionError
+			if errors.As(err, &conversionErr) {
+				writeChatCompletionError(
+					w,
+					http.StatusBadRequest,
+					conversionErr.Message,
+					"invalid_request_error",
+					conversionErr.Param,
+					string(conversionErr.Code),
+				)
+				return
+			}
+			var routingErr *routing.Error
+			if errors.As(err, &routingErr) {
+				writeChatCompletionRoutingError(w, logger, routingErr)
 				return
 			}
 			logger.Error("chat completion request parsing failed", "error", err)
@@ -149,35 +166,30 @@ func registerChatCompletionRoutes(
 			return
 		}
 
-		// 6. 正式路由实现前只允许唯一启用的 OpenAI 渠道。
-		channel, err := channelService.ResolveSoleActive(r.Context(), provider.KindOpenAI)
-		if err != nil {
-			writeChatCompletionChannelError(w, logger, err)
-			return
-		}
-
-		// 7. 流式请求进入逐事件转发分支，并在该分支内管理完整连接生命周期。
+		// 6. 流式请求交给路由服务完成候选选择、首事件预读和提交前故障转移。
 		if chatRequest.Streaming() {
 			relayChatCompletionStream(
 				w,
 				r,
 				logger,
-				openAIClient,
-				channel,
+				router,
 				chatRequest,
 				streamWriteTimeout,
 			)
 			return
 		}
 
-		// 8. 非流式客户端替换 Authorization 并只执行一次完整请求。
-		response, err := openAIClient.CreateChatCompletion(r.Context(), channel, chatRequest)
+		// 7. 非流式请求由路由服务在总预算和最大尝试次数内返回首个成功结果。
+		response, err := router.CreateChatCompletion(r.Context(), chatRequest)
 		if err != nil {
-			writeChatCompletionUpstreamError(w, logger, err)
+			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
+				return
+			}
+			writeChatCompletionRoutingError(w, logger, err)
 			return
 		}
 
-		// 9. 非流式响应已经完整缓冲和校验，可以安全提交 200。
+		// 8. 非流式响应已经完整缓冲和校验，可以安全提交 200。
 		httpx.WriteRawJSON(w, http.StatusOK, response)
 	})
 }
@@ -187,20 +199,19 @@ func relayChatCompletionStream(
 	w http.ResponseWriter,
 	r *http.Request,
 	logger *slog.Logger,
-	openAIClient *openaiupstream.Client,
-	channel provider.ResolvedChannel,
-	chatRequest openaiupstream.ChatCompletionRequest,
+	router *routing.Service,
+	chatRequest routing.ChatRequest,
 	streamWriteTimeout time.Duration,
 ) {
-	// 复用公共 SSE 转发流程，并通过闭包绑定聊天请求和渠道。
+	// 1. 复用公共 SSE 转发流程，并通过闭包绑定已经完成命名空间解析的请求。
 	relayOpenAIEventStream(
 		w,
 		r,
 		logger,
 		"chat_completions",
-		func(ctx context.Context) (*openaiupstream.EventStream, error) {
-			// 具体协议入口负责验证 Chat Completions 请求并打开固定上游路径。
-			return openAIClient.CreateChatCompletionStream(ctx, channel, chatRequest)
+		func(ctx context.Context) (*routing.Stream, error) {
+			// 2. 路由服务只在下游提交前切换候选，返回后固定使用选中的唯一上游流。
+			return router.CreateChatCompletionStream(ctx, chatRequest)
 		},
 		knownChatCompletionErrorParam,
 		streamWriteTimeout,
@@ -215,8 +226,14 @@ func writeChatCompletionStreamEvent(
 	event openaiupstream.ChatCompletionStreamEvent,
 	writeTimeout time.Duration,
 ) error {
-	// 保留既有测试入口并委托给公共 OpenAI SSE 写入器。
-	return writeOpenAIStreamEvent(ctx, w, controller, event, writeTimeout)
+	// 1. 保留既有测试入口，并把 OpenAI 名义事件转换为公共路由事件。
+	return writeOpenAIStreamEvent(
+		ctx,
+		w,
+		controller,
+		routing.StreamEvent{Bytes: event.Bytes, Done: event.Done},
+		writeTimeout,
+	)
 }
 
 // logChatCompletionStreamTermination 记录不包含请求或事件内容的固定流结束分类。
@@ -235,34 +252,16 @@ func writeChatCompletionAuthenticationError(w http.ResponseWriter) {
 	writeOpenAIAuthenticationError(w, knownChatCompletionErrorParam)
 }
 
-// writeChatCompletionChannelError 把唯一渠道选择错误映射为固定 503。
-func writeChatCompletionChannelError(w http.ResponseWriter, logger *slog.Logger, err error) {
-	// 复用公共渠道映射，并使用固定操作名区分日志来源。
-	writeOpenAIChannelError(
+// writeChatCompletionRoutingError 把路由和上游失败映射为稳定公共错误。
+func writeChatCompletionRoutingError(w http.ResponseWriter, logger *slog.Logger, err error) {
+	// 1. 复用公共路由分类，并使用固定操作名区分日志来源。
+	writeOpenAIRoutingError(
 		w,
 		logger,
 		"chat_completions",
 		err,
 		knownChatCompletionErrorParam,
 	)
-}
-
-// writeChatCompletionUpstreamError 把上游失败映射为稳定公共错误。
-func writeChatCompletionUpstreamError(w http.ResponseWriter, logger *slog.Logger, err error) {
-	// 复用公共上游分类，并使用固定操作名区分日志来源。
-	writeOpenAIUpstreamError(
-		w,
-		logger,
-		"chat_completions",
-		err,
-		knownChatCompletionErrorParam,
-	)
-}
-
-// chatCompletionUpstreamStatus 返回可以安全记录的上游 HTTP 状态。
-func chatCompletionUpstreamStatus(upstreamErr *openaiupstream.Error) int {
-	// 保留既有测试辅助名称并委托给公共实现。
-	return openAIUpstreamStatus(upstreamErr)
 }
 
 // writeChatCompletionError 写入 OpenAI 形状的脱敏错误对象。
@@ -313,11 +312,33 @@ func prepareOpenAIModelRequest(next http.Handler) http.Handler {
 
 // knownChatCompletionErrorParam 判断字段名是否可以安全公开。
 func knownChatCompletionErrorParam(name string) bool {
-	// 双重白名单防止未来调用方把请求控制的任意字段名反射到响应。
+	// 1. 白名单覆盖 OpenAI 最低校验与 modelapi 严格转换会返回的固定顶层字段。
 	switch name {
-	case "model", "messages", "stream", "stream_options":
+	case "model",
+		"messages",
+		"max_completion_tokens",
+		"max_tokens",
+		"stream",
+		"stream_options",
+		"temperature",
+		"top_p",
+		"stop",
+		"n",
+		"tools",
+		"tool_choice",
+		"parallel_tool_calls",
+		"metadata",
+		"logprobs",
+		"top_logprobs",
+		"audio",
+		"modalities",
+		"response_format",
+		"prediction",
+		"web_search_options",
+		"service_tier":
 		return true
 	default:
+		// 2. 未知字段名仍编码为 null，不能把调用方控制的键名反射到响应。
 		return false
 	}
 }

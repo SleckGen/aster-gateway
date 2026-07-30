@@ -15,6 +15,9 @@ import (
 	"time"
 
 	"aster-gateway/internal/provider"
+	"aster-gateway/internal/routing"
+	anthropicupstream "aster-gateway/internal/upstream/anthropic"
+	geminiupstream "aster-gateway/internal/upstream/gemini"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
@@ -114,6 +117,203 @@ func TestChatCompletionRelayAuthenticatesAndPreservesContract(t *testing.T) {
 	}
 }
 
+// TestChatCompletionRoutesProviderModelPrefixes 验证服务商前缀会进入对应生产适配器并从实际上游模型名移除。
+func TestChatCompletionRoutesProviderModelPrefixes(t *testing.T) {
+	// tests 描述每个非 OpenAI 前缀对应的协议路径、凭据头和合法响应。
+	tests := []struct {
+		// name 是子测试名称。
+		name string
+		// kind 是渠道使用的服务商协议。
+		kind provider.Kind
+		// publicModel 是调用方发送的命名空间模型。
+		publicModel string
+		// basePath 是渠道配置保留的服务商 API 根路径。
+		basePath string
+		// wantPath 是适配器最终调用的原生路径。
+		wantPath string
+		// credentialHeader 是原生协议使用的认证头。
+		credentialHeader string
+		// upstreamResponse 是协议转换器接受的原生成功响应。
+		upstreamResponse string
+		// wantModel 是 OpenAI 兼容响应中的无前缀模型名。
+		wantModel string
+	}{
+		{
+			name:             "Anthropic",
+			kind:             provider.KindAnthropic,
+			publicModel:      "anthropic/claude-test",
+			basePath:         "/v1",
+			wantPath:         "/v1/messages",
+			credentialHeader: "x-api-key",
+			upstreamResponse: `{"id":"msg_app","type":"message","role":"assistant","content":[{"type":"text","text":"hello"}],"model":"claude-test","stop_reason":"end_turn","stop_sequence":null,"usage":{"input_tokens":2,"output_tokens":1}}`,
+			wantModel:        "claude-test",
+		},
+		{
+			name:             "Gemini",
+			kind:             provider.KindGemini,
+			publicModel:      "gemini/gemini-2.5-flash",
+			basePath:         "/v1beta",
+			wantPath:         "/v1beta/models/gemini-2.5-flash:generateContent",
+			credentialHeader: "x-goog-api-key",
+			upstreamResponse: `{"candidates":[{"content":{"parts":[{"text":"hello"}],"role":"model"},"finishReason":"STOP","index":0}],"usageMetadata":{"promptTokenCount":2,"candidatesTokenCount":1,"totalTokenCount":3},"modelVersion":"gemini-2.5-flash","responseId":"resp_app"}`,
+			wantModel:        "gemini-2.5-flash",
+		},
+	}
+
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			// 1. 原生 TLS 上游验证协议路径、凭据头和已经移除前缀的模型。
+			const providerCredential = "test-prefixed-provider-secret"
+			var calls atomic.Int32
+			upstream := httptest.NewTLSServer(http.HandlerFunc(func(
+				w http.ResponseWriter,
+				r *http.Request,
+			) {
+				calls.Add(1)
+				if r.Method != http.MethodPost || r.URL.Path != test.wantPath {
+					t.Errorf("upstream request = %s %s", r.Method, r.URL.String())
+				}
+				if r.Header.Get(test.credentialHeader) != providerCredential ||
+					r.Header.Get("Authorization") != "" {
+					t.Errorf("upstream authentication headers = %+v", r.Header)
+				}
+				body, err := io.ReadAll(r.Body)
+				if err != nil {
+					t.Errorf("read upstream request: %v", err)
+				}
+				if strings.Contains(string(body), test.publicModel) {
+					t.Errorf("model prefix reached upstream body: %s", body)
+				}
+				w.Header().Set("Content-Type", "application/json")
+				_, _ = io.WriteString(w, test.upstreamResponse)
+			}))
+			t.Cleanup(upstream.Close)
+
+			// 2. 使用与生产相同的三协议客户端和适配器构造应用路由。
+			openAIClient, err := openaiupstream.NewClient(
+				upstream.Client(),
+				"aster-gateway/test",
+			)
+			if err != nil {
+				t.Fatalf("new OpenAI client: %v", err)
+			}
+			anthropicClient, err := anthropicupstream.NewClient(
+				upstream.Client(),
+				"aster-gateway/test",
+			)
+			if err != nil {
+				t.Fatalf("new Anthropic client: %v", err)
+			}
+			anthropicStreamingClient, err := anthropicupstream.NewStreamingClientWithOptions(
+				anthropicupstream.StreamingClientOptions{
+					HTTPClient:  upstream.Client(),
+					UserAgent:   "aster-gateway/test",
+					OpenTimeout: time.Second,
+					IdleTimeout: time.Second,
+					MaxDuration: time.Minute,
+				},
+			)
+			if err != nil {
+				t.Fatalf("new Anthropic streaming client: %v", err)
+			}
+			geminiClient, err := geminiupstream.NewClient(
+				upstream.Client(),
+				"aster-gateway/test",
+			)
+			if err != nil {
+				t.Fatalf("new Gemini client: %v", err)
+			}
+			geminiStreamingClient, err := geminiupstream.NewStreamingClientWithOptions(
+				geminiupstream.StreamingClientOptions{
+					HTTPClient:  upstream.Client(),
+					UserAgent:   "aster-gateway/test",
+					OpenTimeout: time.Second,
+					IdleTimeout: time.Second,
+					MaxDuration: time.Minute,
+				},
+			)
+			if err != nil {
+				t.Fatalf("new Gemini streaming client: %v", err)
+			}
+
+			fixture := newAuthFixtureWithRouterFactory(
+				t,
+				openAIClient,
+				0,
+				func(providerChannels *provider.Service) *routing.Service {
+					// 3. 每种协议使用正式适配器，确保测试覆盖生产路由入口而非测试替身。
+					openAIAdapter, adapterErr := routing.NewOpenAIAdapter(openAIClient)
+					if adapterErr != nil {
+						t.Fatalf("new OpenAI adapter: %v", adapterErr)
+					}
+					anthropicAdapter, adapterErr := routing.NewAnthropicAdapter(
+						anthropicClient,
+						anthropicStreamingClient,
+					)
+					if adapterErr != nil {
+						t.Fatalf("new Anthropic adapter: %v", adapterErr)
+					}
+					geminiAdapter, adapterErr := routing.NewGeminiAdapter(
+						geminiClient,
+						geminiStreamingClient,
+					)
+					if adapterErr != nil {
+						t.Fatalf("new Gemini adapter: %v", adapterErr)
+					}
+					responseAdapter, adapterErr := routing.NewOpenAIResponseAdapter(
+						openAIClient,
+					)
+					if adapterErr != nil {
+						t.Fatalf("new Responses adapter: %v", adapterErr)
+					}
+					return newTestRoutingService(
+						t,
+						providerChannels,
+						openAIAdapter,
+						anthropicAdapter,
+						geminiAdapter,
+						responseAdapter,
+					)
+				},
+			)
+			apiToken := createChatAPIToken(t, fixture)
+			createProviderChannel(
+				t,
+				fixture,
+				test.kind,
+				test.name+" prefixed",
+				upstream.URL+test.basePath,
+				providerCredential,
+				nil,
+				nil,
+			)
+
+			// 4. 公共 OpenAI 兼容入口必须返回转换后的成功响应和无前缀模型。
+			recorder := chatRequest(
+				fixture.handler,
+				http.MethodPost,
+				fmt.Sprintf(
+					`{"model":%q,"messages":[{"role":"user","content":"hello"}],"max_tokens":32}`,
+					test.publicModel,
+				),
+				apiToken,
+				"application/json",
+			)
+			if recorder.Code != http.StatusOK ||
+				!strings.Contains(recorder.Body.String(), `"model":"`+test.wantModel+`"`) ||
+				!strings.Contains(recorder.Body.String(), `"content":"hello"`) ||
+				calls.Load() != 1 {
+				t.Fatalf(
+					"response = %d %s, calls = %d",
+					recorder.Code,
+					recorder.Body.String(),
+					calls.Load(),
+				)
+			}
+		})
+	}
+}
+
 // TestChatCompletionRejectsInvalidRequestsBeforeUpstream 验证入口守卫不会产生上游调用。
 func TestChatCompletionRejectsInvalidRequestsBeforeUpstream(t *testing.T) {
 	// Arrange：上游只记录调用，所有测试请求都应在本地失败。
@@ -147,6 +347,8 @@ func TestChatCompletionRejectsInvalidRequestsBeforeUpstream(t *testing.T) {
 		status int
 		// code 是期望公开错误码。
 		code string
+		// param 是期望保留的安全协议字段；空值表示不额外断言。
+		param string
 	}{
 		{
 			name: "method", method: http.MethodGet,
@@ -167,6 +369,12 @@ func TestChatCompletionRejectsInvalidRequestsBeforeUpstream(t *testing.T) {
 			name: "non-stream options", method: http.MethodPost,
 			body: `{"model":"m","messages":[{"role":"user"}],"stream_options":{}}`, token: apiToken, contentType: "application/json; charset=utf-8",
 			status: http.StatusBadRequest, code: "unsupported_value",
+		},
+		{
+			name: "provider conversion", method: http.MethodPost,
+			body:  `{"model":"anthropic/claude-test","messages":[{"role":"user","content":"hello"}],"max_tokens":32,"response_format":{"type":"json_object"}}`,
+			token: apiToken, contentType: "application/json",
+			status: http.StatusBadRequest, code: "unsupported_value", param: "response_format",
 		},
 		{
 			name: "oversized", method: http.MethodPost,
@@ -199,6 +407,10 @@ func TestChatCompletionRejectsInvalidRequestsBeforeUpstream(t *testing.T) {
 				recorder.Header().Get("WWW-Authenticate") != "Bearer" {
 				t.Fatalf("WWW-Authenticate = %q", recorder.Header().Get("WWW-Authenticate"))
 			}
+			if test.param != "" &&
+				!strings.Contains(recorder.Body.String(), `"param":"`+test.param+`"`) {
+				t.Fatalf("response did not preserve safe param: %s", recorder.Body.String())
+			}
 		})
 	}
 	if calls.Load() != 0 {
@@ -206,13 +418,27 @@ func TestChatCompletionRejectsInvalidRequestsBeforeUpstream(t *testing.T) {
 	}
 }
 
-// TestChatCompletionRequiresSoleActiveChannel 验证无渠道和多渠道都不会隐式选择。
-func TestChatCompletionRequiresSoleActiveChannel(t *testing.T) {
-	// Arrange：准备有效 API Token 和只记录调用的客户端。
-	var calls atomic.Int32
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		w.WriteHeader(http.StatusInternalServerError)
+// TestChatCompletionReturnsUnavailableWithoutChannelsAndFailsOver 验证无渠道返回 503，多个渠道按优先级确定性故障转移。
+func TestChatCompletionReturnsUnavailableWithoutChannelsAndFailsOver(t *testing.T) {
+	// 1. 同一 TLS 上游按渠道路径模拟主渠道失败和备用渠道成功。
+	var primaryCalls atomic.Int32
+	var secondaryCalls atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/primary/v1/chat/completions":
+			primaryCalls.Add(1)
+			http.Error(w, "primary unavailable", http.StatusInternalServerError)
+		case "/secondary/v1/chat/completions":
+			secondaryCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(
+				w,
+				`{"id":"chatcmpl-failover","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"secondary"},"finish_reason":"stop"}]}`,
+			)
+		default:
+			t.Errorf("unexpected upstream path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
 	}))
 	t.Cleanup(upstream.Close)
 	openAIClient, err := openaiupstream.NewClient(upstream.Client(), "aster-gateway/test")
@@ -223,23 +449,50 @@ func TestChatCompletionRequiresSoleActiveChannel(t *testing.T) {
 	apiToken := createChatAPIToken(t, fixture)
 	body := `{"model":"m","messages":[{"role":"user","content":"hello"}]}`
 
-	// Act / Assert：没有启用渠道时返回 503。
+	// 2. 没有启用渠道时必须返回 503。
 	missing := chatRequest(fixture.handler, http.MethodPost, body, apiToken, "application/json")
 	if missing.Code != http.StatusServiceUnavailable ||
 		!strings.Contains(missing.Body.String(), `"code":"provider_unavailable"`) {
 		t.Fatalf("missing response = %d %s", missing.Code, missing.Body.String())
 	}
 
-	// Act：创建两个启用渠道后再次请求。
-	createChatChannel(t, fixture, "Chat primary", upstream.URL, "test-provider-chat-primary")
-	createChatChannel(t, fixture, "Chat secondary", upstream.URL, "test-provider-chat-secondary")
-	ambiguous := chatRequest(fixture.handler, http.MethodPost, body, apiToken, "application/json")
+	// 3. 低数值优先级的主渠道失败后，路由必须尝试备用渠道。
+	primaryPriority := 10
+	secondaryPriority := 20
+	createProviderChannel(
+		t,
+		fixture,
+		provider.KindOpenAI,
+		"Chat primary",
+		upstream.URL+"/primary/v1",
+		"test-provider-chat-primary",
+		&primaryPriority,
+		nil,
+	)
+	createProviderChannel(
+		t,
+		fixture,
+		provider.KindOpenAI,
+		"Chat secondary",
+		upstream.URL+"/secondary/v1",
+		"test-provider-chat-secondary",
+		&secondaryPriority,
+		nil,
+	)
+	failover := chatRequest(fixture.handler, http.MethodPost, body, apiToken, "application/json")
 
-	// Assert：歧义同样返回 503，且两种情况均未调用上游。
-	if ambiguous.Code != http.StatusServiceUnavailable ||
-		!strings.Contains(ambiguous.Body.String(), `"code":"provider_unavailable"`) ||
-		calls.Load() != 0 {
-		t.Fatalf("ambiguous response = %d %s, calls = %d", ambiguous.Code, ambiguous.Body.String(), calls.Load())
+	// 4. 两个渠道各调用一次，调用方只看到备用渠道的成功结果。
+	if failover.Code != http.StatusOK ||
+		!strings.Contains(failover.Body.String(), `"content":"secondary"`) ||
+		primaryCalls.Load() != 1 ||
+		secondaryCalls.Load() != 1 {
+		t.Fatalf(
+			"failover response = %d %s, primary = %d, secondary = %d",
+			failover.Code,
+			failover.Body.String(),
+			primaryCalls.Load(),
+			secondaryCalls.Load(),
+		)
 	}
 }
 
@@ -832,9 +1085,9 @@ func TestChatCompletionErrorDoesNotReflectUnknownParam(t *testing.T) {
 	}
 }
 
-// TestWriteChatCompletionUpstreamErrorMapsStatus 验证公共错误映射的关键状态。
-func TestWriteChatCompletionUpstreamErrorMapsStatus(t *testing.T) {
-	// tests 描述上游错误和公开状态、错误码。
+// TestWriteChatCompletionRoutingErrorMapsStatus 验证统一路由错误映射的关键状态。
+func TestWriteChatCompletionRoutingErrorMapsStatus(t *testing.T) {
+	// tests 描述路由错误和公开状态、错误码。
 	tests := []struct {
 		// name 是子测试名称。
 		name string
@@ -846,35 +1099,32 @@ func TestWriteChatCompletionUpstreamErrorMapsStatus(t *testing.T) {
 		code string
 	}{
 		{
-			name: "rejected",
-			err: &openaiupstream.Error{
-				Kind:       openaiupstream.ErrInvalidResponse,
-				StatusCode: http.StatusUnprocessableEntity,
-			},
+			name:   "rejected",
+			err:    &routing.Error{Kind: routing.ErrProviderRejected},
 			status: http.StatusBadRequest,
 			code:   "provider_rejected_request",
 		},
 		{
-			name: "rate limited",
-			err: &openaiupstream.Error{
-				Kind:       openaiupstream.ErrRateLimited,
-				StatusCode: http.StatusTooManyRequests,
-			},
+			name:   "rate limited",
+			err:    &routing.Error{Kind: routing.ErrRateLimited},
 			status: http.StatusTooManyRequests,
 			code:   "provider_rate_limited",
 		},
 		{
-			name: "unsupported media type",
-			err: &openaiupstream.Error{
-				Kind:       openaiupstream.ErrInvalidResponse,
-				StatusCode: http.StatusUnsupportedMediaType,
-			},
-			status: http.StatusBadRequest,
-			code:   "provider_rejected_request",
+			name:   "no available channel",
+			err:    &routing.Error{Kind: routing.ErrNoAvailableChannel},
+			status: http.StatusServiceUnavailable,
+			code:   "provider_unavailable",
+		},
+		{
+			name:   "upstream unavailable",
+			err:    &routing.Error{Kind: routing.ErrUnavailable},
+			status: http.StatusBadGateway,
+			code:   "provider_unavailable",
 		},
 		{
 			name:   "timeout",
-			err:    &openaiupstream.Error{Kind: openaiupstream.ErrTimeout},
+			err:    &routing.Error{Kind: routing.ErrTimeout},
 			status: http.StatusGatewayTimeout,
 			code:   "provider_timeout",
 		},
@@ -885,7 +1135,7 @@ func TestWriteChatCompletionUpstreamErrorMapsStatus(t *testing.T) {
 		t.Run(test.name, func(t *testing.T) {
 			recorder := httptest.NewRecorder()
 			fixture := newAuthFixture(t)
-			writeChatCompletionUpstreamError(
+			writeChatCompletionRoutingError(
 				recorder,
 				fixtureLogger(fixture),
 				test.err,
@@ -1018,14 +1268,40 @@ func createChatChannel(
 	baseURL string,
 	credential string,
 ) provider.Channel {
-	// 标记辅助函数并通过真实渠道服务执行校验、加密和持久化。
+	// 1. 默认聊天夹具创建使用默认路由配置的 OpenAI 渠道。
+	return createProviderChannel(
+		t,
+		fixture,
+		provider.KindOpenAI,
+		name,
+		baseURL,
+		credential,
+		nil,
+		nil,
+	)
+}
+
+// createProviderChannel 创建指定协议和路由配置的启用测试渠道。
+func createProviderChannel(
+	t *testing.T,
+	fixture authFixture,
+	kind provider.Kind,
+	name string,
+	baseURL string,
+	credential string,
+	priority *int,
+	weight *int,
+) provider.Channel {
+	// 1. 通过真实渠道服务执行校验、加密和持久化。
 	t.Helper()
 	channel, err := fixture.providerChannels.Create(context.Background(), provider.CreateInput{
 		Name:       name,
-		Provider:   provider.KindOpenAI,
+		Provider:   kind,
 		BaseURL:    baseURL,
 		Credential: credential,
 		Status:     provider.StatusActive,
+		Priority:   priority,
+		Weight:     weight,
 	})
 	if err != nil {
 		t.Fatalf("create provider channel: %v", err)

@@ -185,10 +185,13 @@ func (c *Client) CreateChatCompletion(
 	// 3. 只发送一次请求，不进行可能重复计费的自动重试。
 	response, err := c.httpClient.Do(upstreamRequest)
 	if err != nil {
-		if isTimeout(ctx, err) {
-			return nil, &Error{Kind: ErrTimeout}
+		return nil, classifyRequestError(ctx, err)
+	}
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		if response != nil && response.Body != nil {
+			_ = response.Body.Close()
 		}
-		return nil, &Error{Kind: ErrUnavailable}
+		return nil, contextErr
 	}
 	defer response.Body.Close()
 
@@ -199,7 +202,10 @@ func (c *Client) CreateChatCompletion(
 	// 5. 完整缓冲受限响应，避免写出半截成功结果。
 	body, err := readLimited(response.Body, maxChatCompletionResponseBytes)
 	if err != nil {
-		return nil, &Error{Kind: classifyBodyReadError(ctx, err)}
+		return nil, classifyBodyReadError(ctx, err)
+	}
+	if contextErr := requestContextError(ctx); contextErr != nil {
+		return nil, contextErr
 	}
 	if err := validateChatCompletionResponse(body); err != nil {
 		return nil, &Error{Kind: ErrInvalidResponse}

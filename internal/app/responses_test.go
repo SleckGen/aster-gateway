@@ -12,6 +12,7 @@ import (
 	"testing"
 	"time"
 
+	"aster-gateway/internal/provider"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
@@ -175,13 +176,27 @@ func TestResponseRejectsInvalidRequestsBeforeUpstream(t *testing.T) {
 	}
 }
 
-// TestResponseRequiresSoleActiveChannel 验证无渠道和多渠道都不会隐式选择。
-func TestResponseRequiresSoleActiveChannel(t *testing.T) {
-	// Arrange：上游调用计数必须始终为零。
-	var calls atomic.Int32
-	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
-		calls.Add(1)
-		http.Error(w, "unexpected", http.StatusInternalServerError)
+// TestResponseReturnsUnavailableWithoutChannelsAndFailsOver 验证无渠道返回 503，多个 OpenAI 渠道确定性故障转移。
+func TestResponseReturnsUnavailableWithoutChannelsAndFailsOver(t *testing.T) {
+	// 1. 同一 TLS 上游按渠道路径模拟主渠道失败和备用渠道成功。
+	var primaryCalls atomic.Int32
+	var secondaryCalls atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
+		switch r.URL.Path {
+		case "/primary/v1/responses":
+			primaryCalls.Add(1)
+			http.Error(w, "primary unavailable", http.StatusInternalServerError)
+		case "/secondary/v1/responses":
+			secondaryCalls.Add(1)
+			w.Header().Set("Content-Type", "application/json")
+			_, _ = io.WriteString(
+				w,
+				`{"id":"resp-failover","object":"response","created_at":1,"model":"m","output":[],"status":"completed"}`,
+			)
+		default:
+			t.Errorf("unexpected upstream path: %s", r.URL.Path)
+			http.NotFound(w, r)
+		}
 	}))
 	t.Cleanup(upstream.Close)
 	openAIClient, err := openaiupstream.NewClient(upstream.Client(), "aster-gateway/test")
@@ -192,7 +207,7 @@ func TestResponseRequiresSoleActiveChannel(t *testing.T) {
 	apiToken := createChatAPIToken(t, fixture)
 	body := `{"model":"m","input":"hello","store":false}`
 
-	// Act 与 Assert：没有渠道时返回确定的 503。
+	// 2. 没有渠道时必须返回确定的 503。
 	missing := responseRequest(
 		fixture.handler,
 		http.MethodPost,
@@ -205,24 +220,47 @@ func TestResponseRequiresSoleActiveChannel(t *testing.T) {
 		t.Fatalf("missing channel response = %d %s", missing.Code, missing.Body.String())
 	}
 
-	// 创建两个启用渠道后仍然不允许静默选择任意一个。
-	createChatChannel(t, fixture, "Responses primary", upstream.URL, "test-provider-primary")
-	createChatChannel(t, fixture, "Responses secondary", upstream.URL, "test-provider-secondary")
-	ambiguous := responseRequest(
+	// 3. 低数值优先级的主渠道失败后，路由必须尝试备用渠道。
+	primaryPriority := 10
+	secondaryPriority := 20
+	createProviderChannel(
+		t,
+		fixture,
+		provider.KindOpenAI,
+		"Responses primary",
+		upstream.URL+"/primary/v1",
+		"test-provider-primary",
+		&primaryPriority,
+		nil,
+	)
+	createProviderChannel(
+		t,
+		fixture,
+		provider.KindOpenAI,
+		"Responses secondary",
+		upstream.URL+"/secondary/v1",
+		"test-provider-secondary",
+		&secondaryPriority,
+		nil,
+	)
+	failover := responseRequest(
 		fixture.handler,
 		http.MethodPost,
 		body,
 		apiToken,
 		"application/json",
 	)
-	if ambiguous.Code != http.StatusServiceUnavailable ||
-		!strings.Contains(ambiguous.Body.String(), `"code":"provider_unavailable"`) ||
-		calls.Load() != 0 {
+	// 4. 两个渠道各调用一次，调用方只看到备用渠道的成功结果。
+	if failover.Code != http.StatusOK ||
+		!strings.Contains(failover.Body.String(), `"id":"resp-failover"`) ||
+		primaryCalls.Load() != 1 ||
+		secondaryCalls.Load() != 1 {
 		t.Fatalf(
-			"ambiguous response = %d %s, calls = %d",
-			ambiguous.Code,
-			ambiguous.Body.String(),
-			calls.Load(),
+			"failover response = %d %s, primary = %d, secondary = %d",
+			failover.Code,
+			failover.Body.String(),
+			primaryCalls.Load(),
+			secondaryCalls.Load(),
 		)
 	}
 }

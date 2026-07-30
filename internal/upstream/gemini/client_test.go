@@ -633,6 +633,43 @@ func TestGeminiGenerateContentEndpoint(t *testing.T) {
 	}
 }
 
+// TestNewGeminiStreamingHTTPClientAvoidsBodyTimeout 验证生产流式传输不会继承普通请求总时限。
+func TestNewGeminiStreamingHTTPClientAvoidsBodyTimeout(t *testing.T) {
+	// 1. 流式客户端只把配置时长应用于连接、TLS 和响应头阶段。
+	stageTimeout := 7 * time.Second
+	httpClient := NewStreamingHTTPClient(stageTimeout)
+	if httpClient.Timeout != 0 {
+		t.Fatalf("Timeout = %s, want 0", httpClient.Timeout)
+	}
+	transport, ok := httpClient.Transport.(*http.Transport)
+	if !ok || transport == nil {
+		t.Fatalf("Transport = %T, want *http.Transport", httpClient.Transport)
+	}
+	if transport.TLSHandshakeTimeout != stageTimeout ||
+		transport.ResponseHeaderTimeout != stageTimeout {
+		t.Fatalf(
+			"stage timeouts = %s/%s, want %s",
+			transport.TLSHandshakeTimeout,
+			transport.ResponseHeaderTimeout,
+			stageTimeout,
+		)
+	}
+
+	// 2. 流式客户端不携带 Cookie，并继续拒绝任何重定向。
+	if httpClient.Jar != nil {
+		t.Fatal("Jar must be nil")
+	}
+	if httpClient.CheckRedirect == nil {
+		t.Fatal("CheckRedirect = nil")
+	}
+	if err := httpClient.CheckRedirect(
+		&http.Request{},
+		nil,
+	); !errors.Is(err, http.ErrUseLastResponse) {
+		t.Fatalf("CheckRedirect() error = %v, want ErrUseLastResponse", err)
+	}
+}
+
 // clientTestChatRequest 返回客户端测试使用的最小合法规范化请求。
 func clientTestChatRequest(stream bool) modelapi.ChatRequest {
 	// 1. 每次返回独立切片，流式请求同步启用最终用量块。
