@@ -96,6 +96,7 @@ func registerAPITokenRoutes(
 					writeAPITokenError(w, logger, err)
 					return
 				}
+				setAuditSubject(r, "api_token", created.Token.ID)
 				// no-store 阻止浏览器和中间缓存保存一次性明文令牌。
 				w.Header().Set("Cache-Control", "no-store")
 				httpx.WriteJSON(w, http.StatusCreated, createAPITokenResponse{

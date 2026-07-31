@@ -2,14 +2,16 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；模型调用同时具备输出额度预留、累计用量结算、失败释放和管理端用量查询能力。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；模型调用同时具备输出额度预留、累计用量结算、失败释放、入口速率与并发保护，以及可查询的持久化安全审计轨迹。
 
 ## 项目结构
 
 ```text
 cmd/server/       Go 服务进程入口
 internal/app/     HTTP 应用与接口契约
+internal/abuse/   登录和模型入口速率与并发保护
 internal/apitoken/ 下游 API 令牌生命周期
+internal/audit/   安全审计事件模型与服务
 internal/config/  环境配置加载与校验
 internal/credential/ 上游凭据认证加密
 internal/logging/ JSON 结构化日志
@@ -80,6 +82,14 @@ curl http://127.0.0.1:8080/readyz
 | `ROUTING_OPEN_DURATION` | `30s` | 普通故障或认证失败后的渠道熔断时长，允许 1 秒到 10 分钟 |
 | `ROUTING_RATE_LIMIT_DURATION` | `10s` | 渠道受到上游限流后的独立冷却时长，允许 1 秒到 10 分钟 |
 | `USAGE_RESERVATION_TTL` | `15m` | 未结算输出预留的崩溃恢复租约，允许 1 分钟到 1 小时，且必须覆盖路由总预算与最长流生命周期之和 |
+| `ABUSE_LOGIN_IP_LIMIT` | `30` | 单来源地址在登录窗口内允许的请求数 |
+| `ABUSE_LOGIN_IDENTITY_LIMIT` | `5` | 单来源地址与规范化邮箱组合在登录窗口内允许的请求数 |
+| `ABUSE_LOGIN_WINDOW` | `15m` | 登录速率窗口，允许 1 秒到 24 小时 |
+| `ABUSE_MODEL_IP_LIMIT` | `300` | 单来源地址在模型窗口内允许的请求数 |
+| `ABUSE_MODEL_TOKEN_LIMIT` | `60` | 单个有效 API 令牌在模型窗口内允许的请求数 |
+| `ABUSE_MODEL_WINDOW` | `1m` | 模型速率窗口，允许 1 秒到 24 小时 |
+| `ABUSE_MODEL_TOKEN_CONCURRENCY` | `4` | 单个有效 API 令牌允许的在途模型请求数 |
+| `ABUSE_MODEL_GLOBAL_CONCURRENCY` | `100` | 当前进程允许的在途模型请求总数，不得小于单令牌上限 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
 
@@ -124,6 +134,7 @@ docker run --rm -p 8080:8080 \
 | `DELETE` | `/api/v1/admin/api-tokens/{id}` | `admin` | 幂等撤销下游 API 令牌 |
 | `PUT` | `/api/v1/admin/api-tokens/{id}/quota` | `admin` | 设置全生命周期输出令牌额度；`null` 表示无限 |
 | `GET` | `/api/v1/admin/usage` | `admin` | 查询已结算用量，可按 `user_id`、`api_token_id` 和 `limit` 筛选 |
+| `GET` | `/api/v1/admin/audit-events` | `admin` | 查询审计事件，可按动作、结果、用户、API 令牌和数量筛选 |
 | `GET` | `/api/v1/admin/channels` | `admin` | 列出服务商渠道公开元数据 |
 | `POST` | `/api/v1/admin/channels` | `admin` | 创建渠道并加密保存凭据 |
 | `PATCH` | `/api/v1/admin/channels/{id}/status` | `admin` | 启用或禁用渠道 |
@@ -132,6 +143,8 @@ docker run --rm -p 8080:8080 \
 | `GET` | `/api/v1/admin/channels/{id}/models` | `admin` | 实时发现启用渠道可访问的 OpenAI 模型 |
 
 受保护接口使用 `Authorization: Bearer <access_token>`。访问令牌是短期 JWT；服务会在每次请求中重新确认数据库用户仍处于启用状态。
+
+每个请求都会获得服务端生成的 `X-Request-ID`。登录、管理端写操作和公共模型调用会形成只追加审计事件，记录可信主体、固定动作、结果、资源 ID、直接连接来源和状态码；不会记录密码、JWT、API Key、Authorization、查询参数、提示词、工具参数或模型输出。审计查询默认返回 50 条、最多 200 条。审计追加发生在请求处理结束后；数据库写入失败会记录脱敏错误，但不能回滚已经提交的 HTTP 响应。
 
 下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口返回公开前缀、状态、过期时间、使用时间以及输出额度的上限、已用、预留和剩余计数。创建令牌时可通过 `output_token_limit` 设置全生命周期额度，省略或传 `null` 表示无限。请在创建后立即把完整令牌保存到安全的密钥管理系统。
 
@@ -236,8 +249,9 @@ curl -N http://127.0.0.1:8080/v1/responses \
 - 首事件提交前的上游错误仍返回 OpenAI 形状 JSON；提交 200 后的超时或异常只结束 SSE，不会把 JSON 错误混入事件流。
 - 非流式请求以及 SSE 首事件提交前的可切换错误，最多调用 `ROUTING_MAX_ATTEMPTS` 个不同渠道；同一请求不会重复调用同一渠道，首个 SSE 字节提交后永不切换。
 - 成功与错误响应都设置 `Cache-Control: no-store`。
+- 模型接口在验证 API 令牌前执行来源限速，验证后执行令牌限速与两级在途并发限制；拒绝响应使用 `429`、稳定错误码和 `Retry-After`。
 
-生成请求的传输失败无法证明上游尚未开始处理。切换到其他渠道可能产生重复生成、重复工具调用或重复计费；对该风险不可接受时，应把 `ROUTING_MAX_ATTEMPTS` 设置为 `1`。熔断状态、连续失败次数和限流冷却仅保存在当前进程内存中，服务重启后清空，也不会在多个实例之间共享。
+生成请求的传输失败无法证明上游尚未开始处理。切换到其他渠道可能产生重复生成、重复工具调用或重复计费；对该风险不可接受时，应把 `ROUTING_MAX_ATTEMPTS` 设置为 `1`。熔断状态、连续失败次数、入口速率计数、在途并发计数和限流冷却仅保存在当前进程内存中，服务重启后清空，也不会在多个实例之间共享。
 
 普通健康失败达到阈值、认证失败或限流会暂时排除对应渠道。冷却结束后只允许一个 half-open 探针；流式探针会保持独占直到收到合法终止事件或被关闭，因此只有一个渠道且探针生成时间较长时，其他请求可能暂时得到 `503`。这是为了避免并发探针再次压垮尚未确认恢复的渠道。
 
@@ -251,6 +265,8 @@ OpenAI 官方说明 Responses 默认会存储。Aster Gateway 不会静默插入
 | `400` | `invalid_request` / `invalid_type` / `unsupported_value` | 请求字段不合法或流式选项与请求模式不匹配 |
 | `400` | `max_output_tokens_required` | 有限额度令牌的请求没有声明最大输出令牌数 |
 | `413` | `request_too_large` | 请求正文超过 16 MiB |
+| `429` | `rate_limit_exceeded` | 来源地址或有效 API 令牌超过入口速率上限 |
+| `429` | `concurrency_limit_exceeded` | 单令牌或进程在途模型请求已达到上限 |
 | `409` | `provider_operation_unsupported` | 当前渠道协议不支持所请求的管理操作 |
 | `503` | `provider_unavailable` | 没有可用渠道，或候选均处于熔断或限流冷却状态 |
 | `400` | `provider_rejected_request` | 上游拒绝模型或调用参数 |
@@ -314,6 +330,8 @@ make check
 - 同协议优先级、加权选择、提交前故障转移和并发安全的内存熔断。
 - 最终有效尝试的输入、输出和总令牌用量记录，以及预留、结算、释放三态持久化。
 - 幂等结算、并发防超额、过期租约回收和管理端用量筛选接口。
+- 登录来源与身份组合限速、模型来源与令牌限速，以及单令牌和进程级在途并发保护。
+- 请求关联 ID、固定动作白名单、持久化只追加审计事件和管理员筛选接口。
 - 上下游凭据隔离，以及只对实际选中渠道进行凭据解密。
 - 请求、非流式响应与 SSE 单事件大小限制，以及 OpenAI 形状错误响应。
 - SSE 完整事件校验与逐事件刷新；Chat Completions 支持 `[DONE]` 及最终用量块，Responses 支持语义化终止事件。
@@ -328,7 +346,7 @@ make check
 
 当前能力允许管理员保存明确授权的模型服务商 API 凭据，并通过下游 API Token 发起非流式或 SSE 流式 Chat Completions 与 Responses 请求；不包含消费者账号转换或账号池。下游 API Token 只授权应用调用网关，不代表任何上游模型账户。上游凭据只在请求生命周期内解密，并替换下游 Authorization 后发送。
 
-Responses 的 `store`、`previous_response_id` 和会话相关字段会按原始 JSON 透明转发，网关目前不会把上游响应资源的所有权绑定到具体下游令牌。只应向受信任的调用方开放该接口；不需要上游存储时应显式设置 `"store": false`。主密钥轮换、完整 SSRF 防护、响应资源生命周期隔离、请求内容审计和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
+Responses 的 `store`、`previous_response_id` 和会话相关字段会按原始 JSON 透明转发，网关目前不会把上游响应资源的所有权绑定到具体下游令牌。只应向受信任的调用方开放该接口；不需要上游存储时应显式设置 `"store": false`。入口限制器只保护单个进程，并且来源地址只使用直接连接的 `RemoteAddr`，不信任 `Forwarded` 或 `X-Forwarded-For`；反向代理或多实例部署必须在入口层增加集中式限流。主密钥轮换、完整 SSRF 防护、响应资源生命周期隔离和事务内强一致审计尚未实现，在这些安全控制完成前不要把服务直接暴露到不可信公网。
 
 ## 开发方式
 

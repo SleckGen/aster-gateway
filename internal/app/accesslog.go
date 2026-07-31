@@ -5,6 +5,8 @@ import (
 	"log/slog"
 	"net/http"
 	"time"
+
+	"aster-gateway/internal/audit"
 )
 
 // responseMetrics 包装 ResponseWriter 并收集访问日志所需的响应指标。
@@ -66,8 +68,13 @@ func (w *responseMetrics) refreshWriteDeadline() error {
 	return err
 }
 
-// accessLog 为每个请求记录方法、路径、状态码、字节数和耗时。
-func accessLog(logger *slog.Logger, next http.Handler, writeTimeout time.Duration) http.Handler {
+// accessLog 记录请求指标，并在固定安全动作完成后追加持久化审计事件。
+func accessLog(
+	logger *slog.Logger,
+	next http.Handler,
+	writeTimeout time.Duration,
+	auditService *audit.Service,
+) http.Handler {
 	// 返回闭包以复用日志器和下游路由树。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 1. 在调用业务处理器前记录开始时间并包装响应写入器。
@@ -89,7 +96,9 @@ func accessLog(logger *slog.Logger, next http.Handler, writeTimeout time.Duratio
 			"bytes", metrics.bytes,
 			"duration_ms", time.Since(started).Milliseconds(),
 		)
-		// 4. 处理器返回前重新设置期限，保护 net/http 随后的缓冲区和 chunked 终止块刷新。
+		// 4. 只对固定安全动作同步追加不包含正文和凭据的审计事件。
+		appendRequestAudit(logger, auditService, r, metrics.status)
+		// 5. 处理器返回前重新设置期限，保护 net/http 随后的缓冲区和 chunked 终止块刷新。
 		_ = metrics.refreshWriteDeadline()
 	})
 }

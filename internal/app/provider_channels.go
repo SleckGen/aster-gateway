@@ -116,6 +116,7 @@ func registerProviderChannelRoutes(
 					writeProviderChannelError(w, logger, err)
 					return
 				}
+				setAuditSubject(r, "provider_channel", channel.ID)
 				// 响应禁止缓存且只包含公开渠道元数据。
 				w.Header().Set("Cache-Control", "no-store")
 				httpx.WriteJSON(w, http.StatusCreated, channel)

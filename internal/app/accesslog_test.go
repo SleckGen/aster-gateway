@@ -161,6 +161,7 @@ func TestAccessLogRearmsDeadlineForServerFinalFlush(t *testing.T) {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		}),
 		time.Second,
+		nil,
 	)
 	request := httptest.NewRequest(http.MethodGet, "/", nil)
 

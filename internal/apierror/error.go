@@ -16,6 +16,8 @@ const (
 	CodeChannelNotFound = "channel_not_found"
 	// CodeChannelDisabled 表示服务商渠道当前未启用。
 	CodeChannelDisabled = "channel_disabled"
+	// CodeConcurrencyLimitExceeded 表示模型接口在途请求数已达到安全上限。
+	CodeConcurrencyLimitExceeded = "concurrency_limit_exceeded"
 	// CodeForbidden 表示当前身份没有执行操作所需的角色权限。
 	CodeForbidden = "forbidden"
 	// CodeInternal 表示不应向客户端暴露细节的内部错误。
@@ -42,6 +44,8 @@ const (
 	CodeProviderTimeout = "provider_timeout"
 	// CodeProviderUnavailable 表示上游连接或服务暂时不可用。
 	CodeProviderUnavailable = "provider_unavailable"
+	// CodeRateLimitExceeded 表示请求频率已经超过入口安全上限。
+	CodeRateLimitExceeded = "rate_limit_exceeded"
 	// CodeTokenNotFound 表示指定的下游 API 令牌不存在。
 	CodeTokenNotFound = "api_token_not_found"
 	// CodeTokenOwnerUnavailable 表示令牌所属用户不存在或已被禁用。

@@ -6,6 +6,7 @@ import (
 	"net/http"
 	"strings"
 
+	"aster-gateway/internal/abuse"
 	"aster-gateway/internal/apierror"
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/identity"
@@ -54,12 +55,25 @@ type createUserRequest struct {
 }
 
 // registerIdentityRoutes 注册登录、当前用户和管理员用户管理接口。
-func registerIdentityRoutes(mux *http.ServeMux, logger *slog.Logger, service *identity.Service) {
+func registerIdentityRoutes(
+	mux *http.ServeMux,
+	logger *slog.Logger,
+	service *identity.Service,
+	controls *abuse.Controls,
+) {
 	// 1. 登录接口严格解码凭据并签发 JWT。
 	mux.HandleFunc("/api/v1/auth/login", method(http.MethodPost, func(w http.ResponseWriter, r *http.Request) {
 		if service == nil {
 			httpx.WriteError(w, errors.New("identity service is unavailable"))
 			return
+		}
+		// 来源地址总限制在解析正文和执行高成本密码哈希前生效。
+		if controls != nil {
+			decision := controls.AllowLoginIP(requestSourceIP(r))
+			if !decision.Allowed {
+				writeManagementRateLimit(w, decision.RetryAfter)
+				return
+			}
 		}
 		// request 只在当前请求生命周期内保存明文密码。
 		var request loginRequest
@@ -67,12 +81,28 @@ func registerIdentityRoutes(mux *http.ServeMux, logger *slog.Logger, service *id
 			httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
 			return
 		}
+		// 规范化邮箱只以 SHA-256 摘要进入限制器，内存中不保存邮箱原文。
+		identityKey := ""
+		if controls != nil {
+			identityKey = abuse.LoginIdentityKey(requestSourceIP(r), request.Email)
+			decision := controls.AllowLoginIdentity(identityKey)
+			if !decision.Allowed {
+				writeManagementRateLimit(w, decision.RetryAfter)
+				return
+			}
+		}
 		// result 包含一次登录结果，不会写入日志。
 		result, err := service.Login(r.Context(), request.Email, request.Password)
 		if err != nil {
 			writeIdentityError(w, logger, err)
 			return
 		}
+		// 成功认证清除当前组合失败窗口，并把可信用户关联到审计事件。
+		if controls != nil {
+			controls.ResetLoginIdentity(identityKey)
+		}
+		setAuditActor(r, result.User.ID)
+		setAuditSubject(r, "user", result.User.ID)
 		httpx.WriteJSON(w, http.StatusOK, loginResponse{
 			AccessToken: result.AccessToken,
 			TokenType:   "Bearer",
@@ -114,6 +144,7 @@ func registerIdentityRoutes(mux *http.ServeMux, logger *slog.Logger, service *id
 					writeIdentityError(w, logger, err)
 					return
 				}
+				setAuditSubject(r, "user", user.ID)
 				httpx.WriteJSON(w, http.StatusCreated, userResponse{User: user})
 			}))(w, r)
 		default:
@@ -154,7 +185,9 @@ func authenticate(logger *slog.Logger, service *identity.Service, next authentic
 			httpx.WriteError(w, err)
 			return
 		}
-		// 4. 仅把可信用户传递给业务处理器，不传递原始 JWT。
+		// 4. 把可信用户写入请求审计元数据，不保存原始 JWT。
+		setAuditActor(r, user.ID)
+		// 5. 仅把可信用户传递给业务处理器，不传递原始 JWT。
 		next(w, r, user)
 	}
 }

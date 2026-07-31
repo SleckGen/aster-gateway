@@ -34,13 +34,13 @@ func TestOpenPingAndMigrateAreIdempotent(t *testing.T) {
 		t.Fatalf("second Migrate() error = %v", err)
 	}
 
-	// Assert：迁移版本只记录七条且业务表可用。
+	// Assert：迁移版本只记录八条且业务表可用。
 	var count int
 	if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 7 {
-		t.Fatalf("migration count = %d, want 7", count)
+	if count != 8 {
+		t.Fatalf("migration count = %d, want 8", count)
 	}
 	if _, err := store.db.ExecContext(ctx, "INSERT INTO system_metadata(key, value) VALUES (?, ?)", "schema", "ready"); err != nil {
 		t.Fatalf("use system_metadata: %v", err)

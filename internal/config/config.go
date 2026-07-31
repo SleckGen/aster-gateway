@@ -46,6 +46,8 @@ type Config struct {
 	Routing Routing
 	// Usage 保存输出额度预留的崩溃恢复租约配置。
 	Usage Usage
+	// Abuse 保存登录和模型入口的速率及并发保护配置。
+	Abuse Abuse
 }
 
 // App 描述应用名称、版本和环境。
@@ -142,6 +144,26 @@ type Routing struct {
 type Usage struct {
 	// ReservationTTL 是未结算预留保持有效的最长时间。
 	ReservationTTL time.Duration
+}
+
+// Abuse 描述登录与模型入口的固定窗口速率和在途并发上限。
+type Abuse struct {
+	// LoginIPLimit 是单来源地址在登录窗口内允许的请求数。
+	LoginIPLimit int
+	// LoginIdentityLimit 是单来源与邮箱组合在登录窗口内允许的请求数。
+	LoginIdentityLimit int
+	// LoginWindow 是登录速率计数窗口。
+	LoginWindow time.Duration
+	// ModelIPLimit 是单来源地址在模型窗口内允许的请求数。
+	ModelIPLimit int
+	// ModelTokenLimit 是单个有效 API 令牌在模型窗口内允许的请求数。
+	ModelTokenLimit int
+	// ModelWindow 是模型速率计数窗口。
+	ModelWindow time.Duration
+	// ModelTokenConcurrency 是单个有效 API 令牌允许的在途模型请求数。
+	ModelTokenConcurrency int
+	// ModelGlobalConcurrency 是当前进程允许的在途模型请求总数。
+	ModelGlobalConcurrency int
 }
 
 // FromEnv 从当前进程环境变量加载并校验配置。
@@ -260,6 +282,19 @@ func Load(lookup LookupFunc) (Config, error) {
 		Usage: Usage{
 			ReservationTTL: durationValue("USAGE_RESERVATION_TTL", 15*time.Minute),
 		},
+		Abuse: Abuse{
+			LoginIPLimit:          intValue("ABUSE_LOGIN_IP_LIMIT", 30),
+			LoginIdentityLimit:    intValue("ABUSE_LOGIN_IDENTITY_LIMIT", 5),
+			LoginWindow:           durationValue("ABUSE_LOGIN_WINDOW", 15*time.Minute),
+			ModelIPLimit:          intValue("ABUSE_MODEL_IP_LIMIT", 300),
+			ModelTokenLimit:       intValue("ABUSE_MODEL_TOKEN_LIMIT", 60),
+			ModelWindow:           durationValue("ABUSE_MODEL_WINDOW", time.Minute),
+			ModelTokenConcurrency: intValue("ABUSE_MODEL_TOKEN_CONCURRENCY", 4),
+			ModelGlobalConcurrency: intValue(
+				"ABUSE_MODEL_GLOBAL_CONCURRENCY",
+				100,
+			),
+		},
 	}
 
 	// 3. 校验应用身份和运行环境枚举。
@@ -350,7 +385,40 @@ func Load(lookup LookupFunc) (Config, error) {
 			"USAGE_RESERVATION_TTL must cover ROUTING_TOTAL_TIMEOUT plus PROVIDER_STREAM_MAX_DURATION",
 		)
 	}
-	// 7. 校验认证密钥、令牌有效期和密码哈希强度。
+	// 7. 校验入口限速窗口、计数上限和两级并发关系。
+	if cfg.Abuse.LoginWindow < time.Second || cfg.Abuse.LoginWindow > 24*time.Hour {
+		issues = append(issues, "ABUSE_LOGIN_WINDOW must be between 1s and 24h")
+	}
+	if cfg.Abuse.ModelWindow < time.Second || cfg.Abuse.ModelWindow > 24*time.Hour {
+		issues = append(issues, "ABUSE_MODEL_WINDOW must be between 1s and 24h")
+	}
+	// rateLimits 使用固定切片顺序，保证聚合配置错误在每次启动时稳定可读。
+	rateLimits := []struct {
+		// key 是错误消息使用的环境变量名称。
+		key string
+		// value 是已经解析的对应请求上限。
+		value int
+	}{
+		{key: "ABUSE_LOGIN_IP_LIMIT", value: cfg.Abuse.LoginIPLimit},
+		{key: "ABUSE_LOGIN_IDENTITY_LIMIT", value: cfg.Abuse.LoginIdentityLimit},
+		{key: "ABUSE_MODEL_IP_LIMIT", value: cfg.Abuse.ModelIPLimit},
+		{key: "ABUSE_MODEL_TOKEN_LIMIT", value: cfg.Abuse.ModelTokenLimit},
+	}
+	for _, limit := range rateLimits {
+		if limit.value < 1 || limit.value > 1000000 {
+			issues = append(issues, limit.key+" must be between 1 and 1000000")
+		}
+	}
+	if cfg.Abuse.ModelTokenConcurrency < 1 || cfg.Abuse.ModelTokenConcurrency > 10000 {
+		issues = append(issues, "ABUSE_MODEL_TOKEN_CONCURRENCY must be between 1 and 10000")
+	}
+	if cfg.Abuse.ModelGlobalConcurrency < 1 || cfg.Abuse.ModelGlobalConcurrency > 10000 {
+		issues = append(issues, "ABUSE_MODEL_GLOBAL_CONCURRENCY must be between 1 and 10000")
+	}
+	if cfg.Abuse.ModelTokenConcurrency > cfg.Abuse.ModelGlobalConcurrency {
+		issues = append(issues, "ABUSE_MODEL_TOKEN_CONCURRENCY must not exceed ABUSE_MODEL_GLOBAL_CONCURRENCY")
+	}
+	// 8. 校验认证密钥、令牌有效期和密码哈希强度。
 	if cfg.Auth.Issuer == "" {
 		issues = append(issues, "AUTH_ISSUER must not be empty")
 	}
@@ -371,7 +439,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	hasBootstrapEmail := cfg.Auth.BootstrapAdminEmail != ""
 	hasBootstrapPassword := cfg.Auth.BootstrapAdminPassword != ""
-	// 8. 管理员引导邮箱和密码必须成对出现，并分别满足格式要求。
+	// 9. 管理员引导邮箱和密码必须成对出现，并分别满足格式要求。
 	if hasBootstrapEmail != hasBootstrapPassword {
 		issues = append(issues, "AUTH_BOOTSTRAP_ADMIN_EMAIL and AUTH_BOOTSTRAP_ADMIN_PASSWORD must be configured together")
 	}
@@ -390,10 +458,10 @@ func Load(lookup LookupFunc) (Config, error) {
 		}
 	}
 	if len(issues) > 0 {
-		// 9. 任何问题都会阻止启动，并通过单个错误一次性返回。
+		// 10. 任何问题都会阻止启动，并通过单个错误一次性返回。
 		return Config{}, &ValidationError{Issues: issues}
 	}
-	// 10. 只有完全合法的配置才会交给应用启动流程。
+	// 11. 只有完全合法的配置才会交给应用启动流程。
 	return cfg, nil
 }
 

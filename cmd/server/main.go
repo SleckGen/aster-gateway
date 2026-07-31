@@ -12,8 +12,10 @@ import (
 	"syscall"
 	"time"
 
+	"aster-gateway/internal/abuse"
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/app"
+	"aster-gateway/internal/audit"
 	"aster-gateway/internal/config"
 	"aster-gateway/internal/credential"
 	"aster-gateway/internal/identity"
@@ -291,14 +293,32 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize API token service: %w", err)
 	}
-	// 7. 创建与数据库共享事务仓储的用量预留和结算服务。
+	// 7. 创建持久化审计服务和进程内入口流量保护。
+	auditService, err := audit.NewService(store, audit.Options{})
+	if err != nil {
+		return fmt.Errorf("initialize audit service: %w", err)
+	}
+	abuseControls, err := abuse.NewControls(abuse.ControlsOptions{
+		LoginIPLimit:           cfg.Abuse.LoginIPLimit,
+		LoginIdentityLimit:     cfg.Abuse.LoginIdentityLimit,
+		LoginWindow:            cfg.Abuse.LoginWindow,
+		ModelIPLimit:           cfg.Abuse.ModelIPLimit,
+		ModelTokenLimit:        cfg.Abuse.ModelTokenLimit,
+		ModelWindow:            cfg.Abuse.ModelWindow,
+		ModelTokenConcurrency:  cfg.Abuse.ModelTokenConcurrency,
+		ModelGlobalConcurrency: cfg.Abuse.ModelGlobalConcurrency,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize abuse controls: %w", err)
+	}
+	// 8. 创建与数据库共享事务仓储的用量预留和结算服务。
 	usageService, err := usage.NewService(store, usage.Options{
 		ReservationTTL: cfg.Usage.ReservationTTL,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize usage accounting service: %w", err)
 	}
-	// 8. 创建上游凭据加密器和服务商渠道领域服务。
+	// 9. 创建上游凭据加密器和服务商渠道领域服务。
 	credentialCipher, err := credential.New(cfg.Security.ProviderCredentialKey, nil)
 	if err != nil {
 		return fmt.Errorf("initialize provider credential security: %w", err)
@@ -307,13 +327,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize provider channel service: %w", err)
 	}
-	// 9. 构造三协议客户端及共享的多渠道路由、熔断和故障转移服务。
+	// 10. 构造三协议客户端及共享的多渠道路由、熔断和故障转移服务。
 	modelRouting, err := newModelRoutingDependencies(cfg, providerChannelService)
 	if err != nil {
 		return err
 	}
 
-	// 10. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
+	// 11. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
 	handler := app.NewHandler(app.Dependencies{
 		Info:             app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
 		Logger:           logger,
@@ -321,6 +341,8 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		Identity:         identityService,
 		APITokens:        apiTokenService,
 		Usage:            usageService,
+		Abuse:            abuseControls,
+		Audit:            auditService,
 		ProviderChannels: providerChannelService,
 		OpenAI:           modelRouting.OpenAI,
 		Router:           modelRouting.Router,
@@ -330,13 +352,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	// serveErr 缓冲监听协程的唯一终止结果，避免关闭流程阻塞协程。
 	serveErr := make(chan error, 1)
-	// 11. 在独立协程中启动阻塞的 HTTP 监听。
+	// 12. 在独立协程中启动阻塞的 HTTP 监听。
 	go func() {
 		logger.Info("http server listening", "address", cfg.HTTP.Addr, "environment", cfg.App.Env, "version", cfg.App.Version)
 		serveErr <- server.ListenAndServe()
 	}()
 
-	// 12. 等待监听失败、服务器关闭或操作系统终止信号。
+	// 13. 等待监听失败、服务器关闭或操作系统终止信号。
 	select {
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -347,7 +369,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("shutdown requested")
 	}
 
-	// 13. 优先优雅关闭；超时后强制断开连接并等待监听协程退出。
+	// 14. 优先优雅关闭；超时后强制断开连接并等待监听协程退出。
 	if err := shutdownHTTPServer(server, serveErr, cfg.HTTP.ShutdownTimeout); err != nil {
 		return err
 	}

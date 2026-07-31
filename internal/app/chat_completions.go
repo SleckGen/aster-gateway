@@ -9,6 +9,7 @@ import (
 	"net/http"
 	"time"
 
+	"aster-gateway/internal/abuse"
 	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/modelapi"
@@ -30,6 +31,7 @@ func registerChatCompletionRoutes(
 	tokenService *apitoken.Service,
 	usageService *usage.Service,
 	router *routing.Service,
+	controls *abuse.Controls,
 	streamWriteTimeout time.Duration,
 ) {
 	// 单一路由自行处理方法错误，以保持公共模型接口的 OpenAI 错误形状。
@@ -62,8 +64,16 @@ func registerChatCompletionRoutes(
 			)
 			return
 		}
+		// 3. 来源限速在令牌验证前生效，降低无效令牌枚举成本。
+		if controls != nil {
+			decision := controls.AllowModelIP(requestSourceIP(r))
+			if !decision.Allowed {
+				writeChatCompletionRateLimit(w, decision.RetryAfter)
+				return
+			}
+		}
 
-		// 3. 严格提取并验证下游 API Token；无效令牌不会读取提示词正文。
+		// 4. 严格提取并验证下游 API Token；无效令牌不会读取提示词正文。
 		token, ok := bearerToken(r.Header.Get("Authorization"))
 		if !ok {
 			writeChatCompletionAuthenticationError(w)
@@ -86,8 +96,23 @@ func registerChatCompletionRoutes(
 			)
 			return
 		}
+		setAuditAPIToken(r, principal.TokenID, principal.UserID)
+		// 有效令牌限速与并发许可均在读取正文和建立额度预留前完成。
+		if controls != nil {
+			decision := controls.AllowModelToken(principal.TokenID)
+			if !decision.Allowed {
+				writeChatCompletionRateLimit(w, decision.RetryAfter)
+				return
+			}
+			release, allowed := controls.AcquireModel(principal.TokenID)
+			if !allowed {
+				writeChatCompletionConcurrencyLimit(w)
+				return
+			}
+			defer release()
+		}
 
-		// 4. 公共兼容接口只接收 JSON 媒体类型。
+		// 5. 公共兼容接口只接收 JSON 媒体类型。
 		mediaType, _, err := mime.ParseMediaType(r.Header.Get("Content-Type"))
 		if err != nil || mediaType != "application/json" {
 			writeChatCompletionError(

@@ -8,8 +8,10 @@ import (
 	"net/http"
 	"time"
 
+	"aster-gateway/internal/abuse"
 	"aster-gateway/internal/apierror"
 	"aster-gateway/internal/apitoken"
+	"aster-gateway/internal/audit"
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/provider"
@@ -46,6 +48,10 @@ type Dependencies struct {
 	APITokens *apitoken.Service
 	// Usage 提供公共模型调用的额度预留、结算和查询能力。
 	Usage *usage.Service
+	// Abuse 提供登录和模型接口的进程内速率与并发保护。
+	Abuse *abuse.Controls
+	// Audit 提供安全动作的持久化审计写入和管理查询。
+	Audit *audit.Service
 	// ProviderChannels 提供上游服务商渠道管理能力。
 	ProviderChannels *provider.Service
 	// OpenAI 仅提供管理接口使用的 OpenAI 官方模型发现能力。
@@ -105,10 +111,11 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		httpx.WriteJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
 	}))
 	// 3. 注册身份、API 令牌和服务商渠道管理路由。
-	registerIdentityRoutes(mux, logger, dependencies.Identity)
+	registerIdentityRoutes(mux, logger, dependencies.Identity, dependencies.Abuse)
 	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
 	registerUsageRoutes(mux, logger, dependencies.Identity, dependencies.Usage)
 	registerProviderChannelRoutes(mux, logger, dependencies.Identity, dependencies.ProviderChannels, dependencies.OpenAI)
+	registerAuditRoutes(mux, logger, dependencies.Identity, dependencies.Audit)
 	// 4. 注册使用下游 API Token 的公共模型调用接口。
 	registerChatCompletionRoutes(
 		mux,
@@ -116,6 +123,7 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		dependencies.APITokens,
 		dependencies.Usage,
 		dependencies.Router,
+		dependencies.Abuse,
 		dependencies.WriteTimeout,
 	)
 	registerResponseRoutes(
@@ -124,6 +132,7 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		dependencies.APITokens,
 		dependencies.Usage,
 		dependencies.Router,
+		dependencies.Abuse,
 		dependencies.WriteTimeout,
 	)
 	// 5. 最后注册兜底 404，确保管理接口错误契约统一。
@@ -132,7 +141,12 @@ func NewHandler(dependencies Dependencies) http.Handler {
 	})
 
 	// 6. 先应用访问日志和惰性写入时限，再让模型请求准备层访问原始 net/http 连接能力。
-	return prepareOpenAIModelRequest(accessLog(logger, mux, dependencies.WriteTimeout))
+	return withRequestMetadata(
+		logger,
+		prepareOpenAIModelRequest(
+			accessLog(logger, mux, dependencies.WriteTimeout, dependencies.Audit),
+		),
+	)
 }
 
 // method 把单个 HTTP 方法约束包装为可复用的 HandlerFunc。

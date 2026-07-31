@@ -41,30 +41,44 @@ func TestLoadDefaults(t *testing.T) {
 		cfg.Routing.RateLimitDuration != 10*time.Second {
 		t.Fatalf("unexpected routing config: %+v", cfg.Routing)
 	}
+	if cfg.Abuse.LoginIPLimit != 30 || cfg.Abuse.LoginIdentityLimit != 5 ||
+		cfg.Abuse.LoginWindow != 15*time.Minute || cfg.Abuse.ModelIPLimit != 300 ||
+		cfg.Abuse.ModelTokenLimit != 60 || cfg.Abuse.ModelWindow != time.Minute ||
+		cfg.Abuse.ModelTokenConcurrency != 4 || cfg.Abuse.ModelGlobalConcurrency != 100 {
+		t.Fatalf("unexpected abuse config: %+v", cfg.Abuse)
+	}
 }
 
 // TestLoadOverrides 验证显式环境值会覆盖对应默认配置。
 func TestLoadOverrides(t *testing.T) {
 	// Arrange：构造生产环境所需的合法覆盖集合。
 	values := map[string]string{
-		"APP_ENV":                      "production",
-		"AUTH_JWT_SECRET":              "production-secret-with-at-least-32-bytes",
-		"PROVIDER_CREDENTIAL_KEY":      "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
-		"PROVIDER_REQUEST_TIMEOUT":     "45s",
-		"PROVIDER_STREAM_IDLE_TIMEOUT": "90s",
-		"PROVIDER_STREAM_MAX_DURATION": "15m",
-		"ROUTING_MAX_ATTEMPTS":         "4",
-		"ROUTING_TOTAL_TIMEOUT":        "75s",
-		"ROUTING_FAILURE_THRESHOLD":    "7",
-		"ROUTING_OPEN_DURATION":        "2m",
-		"ROUTING_RATE_LIMIT_DURATION":  "45s",
-		"USAGE_RESERVATION_TTL":        "17m",
-		"HTTP_ADDR":                    "0.0.0.0:9000",
-		"HTTP_SHUTDOWN_TIMEOUT":        "15s",
-		"LOG_LEVEL":                    "debug",
-		"DATABASE_DSN":                 "file:data/gateway.db",
-		"DATABASE_MAX_OPEN_CONNS":      "4",
-		"DATABASE_MAX_IDLE_CONNS":      "2",
+		"APP_ENV":                        "production",
+		"AUTH_JWT_SECRET":                "production-secret-with-at-least-32-bytes",
+		"PROVIDER_CREDENTIAL_KEY":        "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
+		"PROVIDER_REQUEST_TIMEOUT":       "45s",
+		"PROVIDER_STREAM_IDLE_TIMEOUT":   "90s",
+		"PROVIDER_STREAM_MAX_DURATION":   "15m",
+		"ROUTING_MAX_ATTEMPTS":           "4",
+		"ROUTING_TOTAL_TIMEOUT":          "75s",
+		"ROUTING_FAILURE_THRESHOLD":      "7",
+		"ROUTING_OPEN_DURATION":          "2m",
+		"ROUTING_RATE_LIMIT_DURATION":    "45s",
+		"USAGE_RESERVATION_TTL":          "17m",
+		"ABUSE_LOGIN_IP_LIMIT":           "40",
+		"ABUSE_LOGIN_IDENTITY_LIMIT":     "6",
+		"ABUSE_LOGIN_WINDOW":             "20m",
+		"ABUSE_MODEL_IP_LIMIT":           "400",
+		"ABUSE_MODEL_TOKEN_LIMIT":        "80",
+		"ABUSE_MODEL_WINDOW":             "2m",
+		"ABUSE_MODEL_TOKEN_CONCURRENCY":  "8",
+		"ABUSE_MODEL_GLOBAL_CONCURRENCY": "120",
+		"HTTP_ADDR":                      "0.0.0.0:9000",
+		"HTTP_SHUTDOWN_TIMEOUT":          "15s",
+		"LOG_LEVEL":                      "debug",
+		"DATABASE_DSN":                   "file:data/gateway.db",
+		"DATABASE_MAX_OPEN_CONNS":        "4",
+		"DATABASE_MAX_IDLE_CONNS":        "2",
 	}
 	// Act：通过可注入查询函数加载覆盖值。
 	cfg, err := Load(func(key string) (string, bool) {
@@ -95,6 +109,33 @@ func TestLoadOverrides(t *testing.T) {
 		cfg.Routing.OpenDuration != 2*time.Minute ||
 		cfg.Routing.RateLimitDuration != 45*time.Second {
 		t.Fatalf("routing override not applied: %+v", cfg.Routing)
+	}
+	if cfg.Abuse.LoginIPLimit != 40 || cfg.Abuse.LoginIdentityLimit != 6 ||
+		cfg.Abuse.LoginWindow != 20*time.Minute || cfg.Abuse.ModelIPLimit != 400 ||
+		cfg.Abuse.ModelTokenLimit != 80 || cfg.Abuse.ModelWindow != 2*time.Minute ||
+		cfg.Abuse.ModelTokenConcurrency != 8 || cfg.Abuse.ModelGlobalConcurrency != 120 {
+		t.Fatalf("abuse override not applied: %+v", cfg.Abuse)
+	}
+}
+
+// TestLoadRejectsInvalidAbuseControls 验证窗口、计数和并发层级在启动前被拒绝。
+func TestLoadRejectsInvalidAbuseControls(t *testing.T) {
+	// Arrange：同时提供多个错误值，确认聚合校验不会只返回首项。
+	values := map[string]string{
+		"ABUSE_LOGIN_IP_LIMIT":           "0",
+		"ABUSE_MODEL_WINDOW":             "25h",
+		"ABUSE_MODEL_TOKEN_CONCURRENCY":  "9",
+		"ABUSE_MODEL_GLOBAL_CONCURRENCY": "8",
+	}
+	_, err := Load(func(key string) (string, bool) {
+		value, ok := values[key]
+		return value, ok
+	})
+	if err == nil ||
+		!strings.Contains(err.Error(), "ABUSE_LOGIN_IP_LIMIT") ||
+		!strings.Contains(err.Error(), "ABUSE_MODEL_WINDOW") ||
+		!strings.Contains(err.Error(), "must not exceed") {
+		t.Fatalf("Load() error = %v", err)
 	}
 }
 

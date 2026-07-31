@@ -13,6 +13,7 @@ import (
 	"time"
 
 	"aster-gateway/internal/apitoken"
+	"aster-gateway/internal/audit"
 	"aster-gateway/internal/credential"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/provider"
@@ -31,6 +32,14 @@ type authFixture struct {
 	service *identity.Service
 	// apiTokens 是下游令牌服务。
 	apiTokens *apitoken.Service
+	// usage 是模型请求额度预留和结算服务。
+	usage *usage.Service
+	// router 是公共模型请求使用的测试路由服务。
+	router *routing.Service
+	// audit 是写入当前夹具数据库的审计服务。
+	audit *audit.Service
+	// database 是当前夹具独享的持久化仓储。
+	database *sqlstore.Store
 	// providerChannels 是上游服务商渠道服务。
 	providerChannels *provider.Service
 	// logs 收集完整应用结构化日志以验证凭据不泄露。
@@ -165,6 +174,10 @@ func newAuthFixtureWithRouterFactory(
 	if err != nil {
 		t.Fatalf("new usage service: %v", err)
 	}
+	auditService, err := audit.NewService(database, audit.Options{})
+	if err != nil {
+		t.Fatalf("new audit service: %v", err)
+	}
 	protector, err := credential.New([]byte("0123456789abcdef0123456789abcdef"), nil)
 	if err != nil {
 		t.Fatalf("new credential cipher: %v", err)
@@ -205,6 +218,7 @@ func newAuthFixtureWithRouterFactory(
 		Identity:         service,
 		APITokens:        apiTokens,
 		Usage:            usageService,
+		Audit:            auditService,
 		ProviderChannels: providerChannels,
 		OpenAI:           openAIClient,
 		Router:           router,
@@ -214,6 +228,10 @@ func newAuthFixtureWithRouterFactory(
 		handler:          handler,
 		service:          service,
 		apiTokens:        apiTokens,
+		usage:            usageService,
+		router:           router,
+		audit:            auditService,
+		database:         database,
 		providerChannels: providerChannels,
 		logs:             logs,
 		admin:            admin,
