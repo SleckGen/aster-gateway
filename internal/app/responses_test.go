@@ -191,7 +191,7 @@ func TestResponseReturnsUnavailableWithoutChannelsAndFailsOver(t *testing.T) {
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(
 				w,
-				`{"id":"resp-failover","object":"response","created_at":1,"model":"m","output":[],"status":"completed"}`,
+				`{"id":"resp-failover","object":"response","created_at":1,"model":"m","output":[],"status":"completed","usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}}`,
 			)
 		default:
 			t.Errorf("unexpected upstream path: %s", r.URL.Path)
@@ -538,11 +538,15 @@ func responseRequest(
 // appResponseLifecycleEvent 返回应用集成测试使用的完整 Responses 生命周期事件。
 func appResponseLifecycleEvent(eventType, status string) string {
 	// 测试调用只使用固定 ASCII 类型和状态，不参与生产 JSON 构造。
+	usageField := ""
+	if eventType == "response.completed" || eventType == "response.incomplete" {
+		usageField = `,"usage":{"input_tokens":1,"output_tokens":1,"total_tokens":2}`
+	}
 	return "event: " + eventType + "\n" +
 		`data: {"type":"` + eventType +
 		`","response":{"id":"resp-app","object":"response","created_at":1,"model":"m","output":[],"status":"` +
 		status +
-		`"},"sequence_number":1}` + "\n\n"
+		`"` + usageField + `},"sequence_number":1}` + "\n\n"
 }
 
 // appResponseTextDelta 返回应用集成测试使用的文本增量事件。

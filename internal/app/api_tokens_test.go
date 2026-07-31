@@ -65,6 +65,29 @@ func TestAdminAPITokenLifecycle(t *testing.T) {
 	if filtered.Code != http.StatusOK || !strings.Contains(filtered.Body.String(), `"data":[]`) {
 		t.Fatalf("filtered list response = %d %s", filtered.Code, filtered.Body.String())
 	}
+	// Act / Assert：管理员可以设置有限额度并通过 null 恢复无限额度。
+	quotaPath := "/api/v1/admin/api-tokens/" + created.APIToken.ID + "/quota"
+	limited := request(fixture.handler, http.MethodPut, quotaPath, `{"output_token_limit":50}`, adminToken)
+	var limitedToken apitoken.Token
+	if limited.Code != http.StatusOK ||
+		json.NewDecoder(limited.Body).Decode(&limitedToken) != nil ||
+		limitedToken.OutputTokenLimit == nil ||
+		limitedToken.OutputTokensRemaining == nil ||
+		*limitedToken.OutputTokenLimit != 50 ||
+		*limitedToken.OutputTokensRemaining != 50 {
+		t.Fatalf("limited quota response = %d %s", limited.Code, limited.Body.String())
+	}
+	unlimited := request(fixture.handler, http.MethodPut, quotaPath, `{"output_token_limit":null}`, adminToken)
+	if unlimited.Code != http.StatusOK ||
+		!strings.Contains(unlimited.Body.String(), `"output_token_limit":null`) ||
+		!strings.Contains(unlimited.Body.String(), `"output_tokens_remaining":null`) {
+		t.Fatalf("unlimited quota response = %d %s", unlimited.Code, unlimited.Body.String())
+	}
+	// 当前尚未发生模型调用，用量查询应返回稳定空数组。
+	usageRecorder := request(fixture.handler, http.MethodGet, "/api/v1/admin/usage", "", adminToken)
+	if usageRecorder.Code != http.StatusOK || !strings.Contains(usageRecorder.Body.String(), `"data":[]`) {
+		t.Fatalf("usage response = %d %s", usageRecorder.Code, usageRecorder.Body.String())
+	}
 
 	// Act / Assert：首次和重复撤销均返回 204。
 	revokePath := "/api/v1/admin/api-tokens/" + created.APIToken.ID

@@ -62,6 +62,43 @@ func (r ChatCompletionRequest) Streaming() bool {
 	return r.stream
 }
 
+// WithStreamUsage 返回强制上游在流结束前附带累计用量的请求副本。
+func (r ChatCompletionRequest) WithStreamUsage() (ChatCompletionRequest, error) {
+	// 1. 仅流式且已经完成解析的请求可以追加内部计量选项。
+	if !r.stream || len(r.body) == 0 {
+		return ChatCompletionRequest{}, newChatValidationError(
+			"stream usage requires a streaming request",
+			"stream_options",
+			"unsupported_value",
+		)
+	}
+	fields, err := decodeJSONObjectFields(r.body)
+	if err != nil {
+		return ChatCompletionRequest{}, err
+	}
+	// 2. 保留调用方其他流选项，并只覆盖网关结算必须启用的 include_usage。
+	options := make(map[string]json.RawMessage)
+	if rawOptions, exists := fields["stream_options"]; exists {
+		options, err = decodeJSONObjectFields(rawOptions)
+		if err != nil {
+			return ChatCompletionRequest{}, err
+		}
+	}
+	options["include_usage"] = json.RawMessage("true")
+	rawOptions, err := json.Marshal(options)
+	if err != nil {
+		return ChatCompletionRequest{}, err
+	}
+	fields["stream_options"] = rawOptions
+	body, err := json.Marshal(fields)
+	if err != nil {
+		return ChatCompletionRequest{}, err
+	}
+	// 3. 原字段值继续以 RawMessage 编码，不改变数字精度或未知扩展内容。
+	r.body = body
+	return r, nil
+}
+
 // ParseChatCompletionRequest 校验 Chat Completions 的最低请求契约。
 func ParseChatCompletionRequest(body []byte) (ChatCompletionRequest, error) {
 	// 1. 解析单个顶层对象并拒绝重复字段和尾随 JSON。

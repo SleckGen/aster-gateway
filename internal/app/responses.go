@@ -13,6 +13,7 @@ import (
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/routing"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 )
 
 // responseOperation 是公共错误和日志使用的固定 Responses 操作标识。
@@ -23,6 +24,7 @@ func registerResponseRoutes(
 	mux *http.ServeMux,
 	logger *slog.Logger,
 	tokenService *apitoken.Service,
+	usageService *usage.Service,
 	router *routing.Service,
 	streamWriteTimeout time.Duration,
 ) {
@@ -44,7 +46,7 @@ func registerResponseRoutes(
 		}
 
 		// 2. 关键依赖缺失时返回不暴露内部装配信息的固定错误。
-		if tokenService == nil || router == nil {
+		if tokenService == nil || usageService == nil || router == nil {
 			logger.Error("response dependencies are unavailable")
 			writeResponseError(
 				w,
@@ -63,7 +65,8 @@ func registerResponseRoutes(
 			writeResponseAuthenticationError(w)
 			return
 		}
-		if _, err := tokenService.Verify(r.Context(), token); err != nil {
+		principal, err := tokenService.Verify(r.Context(), token)
+		if err != nil {
 			if errors.Is(err, apitoken.ErrInvalidAPIToken) {
 				writeResponseAuthenticationError(w)
 				return
@@ -144,8 +147,27 @@ func registerResponseRoutes(
 			)
 			return
 		}
+		// 6. 在任何上游尝试前原子预留 Responses 声明的最大输出额度。
+		accounting, err := newUsageLifecycle(
+			r.Context(),
+			usageService,
+			principal,
+			usage.OperationResponses,
+			responseRequest.MaxOutputTokens(),
+		)
+		if err != nil {
+			writeUsageReservationError(
+				w,
+				logger,
+				err,
+				"max_output_tokens",
+				writeResponseError,
+			)
+			return
+		}
+		defer accounting.releaseDeferred(logger)
 
-		// 6. Responses 保持 OpenAI 专属，但由路由服务在同协议渠道间选择和故障转移。
+		// 7. Responses 保持 OpenAI 专属，但由路由服务在同协议渠道间选择和故障转移。
 		if responseRequest.Streaming() {
 			relayResponseStream(
 				w,
@@ -154,12 +176,13 @@ func registerResponseRoutes(
 				router,
 				responseRequest,
 				streamWriteTimeout,
+				accounting,
 			)
 			return
 		}
 
-		// 7. 非流式调用共享路由总预算，并只返回已经完整校验的成功响应。
-		response, err := router.CreateResponse(r.Context(), responseRequest)
+		// 8. 非流式调用只返回已经通过累计用量校验的最终成功响应。
+		result, err := router.CreateResponseResult(r.Context(), responseRequest)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 				return
@@ -167,9 +190,14 @@ func registerResponseRoutes(
 			writeResponseRoutingError(w, logger, err)
 			return
 		}
+		if err := accounting.settle(r.Context(), result); err != nil {
+			logger.Error("response usage settlement failed", "error", err)
+			writeResponseError(w, http.StatusInternalServerError, "gateway request failed", "api_error", "", "internal_error")
+			return
+		}
 
-		// 8. 非流式响应已经完整缓冲和校验，可以安全提交 200。
-		httpx.WriteRawJSON(w, http.StatusOK, response)
+		// 9. 只有结算提交成功后才向调用方提交 200 响应。
+		httpx.WriteRawJSON(w, http.StatusOK, result.Body)
 	})
 }
 
@@ -181,6 +209,7 @@ func relayResponseStream(
 	router *routing.Service,
 	responseRequest openaiupstream.ResponseRequest,
 	streamWriteTimeout time.Duration,
+	accounting *usageLifecycle,
 ) {
 	// 1. 使用闭包绑定已经验证的请求，并由路由服务打开选中的 Responses 上游。
 	openStream := func(ctx context.Context) (*routing.Stream, error) {
@@ -195,6 +224,7 @@ func relayResponseStream(
 		openStream,
 		knownResponseErrorParam,
 		streamWriteTimeout,
+		accounting.observeStream,
 	)
 }
 
@@ -241,7 +271,7 @@ func writeResponseError(
 func knownResponseErrorParam(name string) bool {
 	// 双重白名单阻止请求控制的未知字段名被反射到公开响应。
 	switch name {
-	case "model", "input", "stream", "stream_options":
+	case "model", "input", "max_output_tokens", "stream", "stream_options":
 		return true
 	default:
 		return false

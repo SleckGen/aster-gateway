@@ -70,8 +70,20 @@ func NewService(store Store, options Options) (*Service, error) {
 	return &Service{store: store, random: options.Random, now: options.Now}, nil
 }
 
-// Create 校验输入、生成随机令牌并只保存 secret 摘要。
+// Create 使用无限输出额度创建 API 令牌，保留原有调用方的简洁入口。
 func (s *Service) Create(ctx context.Context, userID, name string, expiresAt *time.Time) (CreatedToken, error) {
+	// 统一转交带额度入口，确保生成与持久化逻辑只有一份实现。
+	return s.CreateWithQuota(ctx, userID, name, expiresAt, nil)
+}
+
+// CreateWithQuota 校验输入、生成随机令牌并保存 secret 摘要与可选输出额度。
+func (s *Service) CreateWithQuota(
+	ctx context.Context,
+	userID string,
+	name string,
+	expiresAt *time.Time,
+	outputTokenLimit *int64,
+) (CreatedToken, error) {
 	// 1. 清理并校验所属用户 ID 和用途名称。
 	userID = strings.TrimSpace(userID)
 	if userID == "" {
@@ -90,8 +102,13 @@ func (s *Service) Create(ctx context.Context, userID, name string, expiresAt *ti
 		}
 		expiresAt = &normalized
 	}
+	// 3. 有限额度必须是领域允许范围内的正整数，并复制调用方指针避免后续篡改。
+	if err := validateOutputTokenLimit(outputTokenLimit); err != nil {
+		return CreatedToken{}, err
+	}
+	outputTokenLimit = cloneOutputTokenLimit(outputTokenLimit)
 
-	// 3. 分别生成 96 位公开 ID 和 256 位秘密值。
+	// 4. 分别生成 96 位公开 ID 和 256 位秘密值。
 	publicID, err := randomPart(s.random, publicIDBytes)
 	if err != nil {
 		return CreatedToken{}, fmt.Errorf("generate API token ID: %w", err)
@@ -100,24 +117,66 @@ func (s *Service) Create(ctx context.Context, userID, name string, expiresAt *ti
 	if err != nil {
 		return CreatedToken{}, fmt.Errorf("generate API token secret: %w", err)
 	}
-	// 4. 只把 secret 摘要放入待持久化实体。
+	// 5. 只把 secret 摘要与额度配置放入待持久化实体。
 	prefix := "ag_" + publicID
 	token := Token{
-		ID:         publicID,
-		UserID:     userID,
-		Name:       name,
-		Prefix:     prefix,
-		SecretHash: hashSecret(secretRaw),
-		Status:     StatusActive,
-		ExpiresAt:  expiresAt,
+		ID:               publicID,
+		UserID:           userID,
+		Name:             name,
+		Prefix:           prefix,
+		SecretHash:       hashSecret(secretRaw),
+		Status:           StatusActive,
+		ExpiresAt:        expiresAt,
+		OutputTokenLimit: outputTokenLimit,
 	}
-	// 5. 仓储层再次确认所属用户仍处于启用状态。
+	// 6. 仓储层再次确认所属用户仍处于启用状态。
 	created, err := s.store.CreateAPIToken(ctx, token)
 	if err != nil {
 		return CreatedToken{}, fmt.Errorf("create API token: %w", err)
 	}
-	// 6. 完整明文仅通过本次返回值交给创建接口。
+	// 7. 完整明文仅通过本次返回值交给创建接口。
 	return CreatedToken{Plaintext: prefix + "_" + secret, Token: created}, nil
+}
+
+// SetQuota 校验公开 ID 与可选额度并原子更新令牌的输出额度。
+func (s *Service) SetQuota(ctx context.Context, id string, outputTokenLimit *int64) (Token, error) {
+	// 1. 非法公开 ID 对外统一表现为资源不存在，避免探测内部数据。
+	id = strings.TrimSpace(id)
+	if !validPublicID(id) {
+		return Token{}, ErrTokenNotFound
+	}
+	// 2. nil 表示取消限制；有限值必须保持在安全整数范围内。
+	if err := validateOutputTokenLimit(outputTokenLimit); err != nil {
+		return Token{}, err
+	}
+	// 3. 仓储在同一事务中释放过期预留并校验新额度下界。
+	token, err := s.store.UpdateAPITokenQuota(ctx, id, cloneOutputTokenLimit(outputTokenLimit), s.now().UTC())
+	if err != nil {
+		return Token{}, fmt.Errorf("update API token quota: %w", err)
+	}
+	return token, nil
+}
+
+// validateOutputTokenLimit 校验可选输出令牌额度的数值边界。
+func validateOutputTokenLimit(value *int64) error {
+	// nil 明确表示无限额度，不参与数值校验。
+	if value == nil {
+		return nil
+	}
+	if *value < 1 || *value > MaxOutputTokenLimit {
+		return &ValidationError{Message: "output_token_limit must be between 1 and 9000000000000000"}
+	}
+	return nil
+}
+
+// cloneOutputTokenLimit 复制可选额度，隔离调用方对原始变量的后续修改。
+func cloneOutputTokenLimit(value *int64) *int64 {
+	// 无限额度不需要分配新指针。
+	if value == nil {
+		return nil
+	}
+	cloned := *value
+	return &cloned
 }
 
 // Verify 严格验证完整 API 令牌并返回可信下游调用身份。

@@ -14,6 +14,7 @@ import (
 	"aster-gateway/internal/modelapi"
 	"aster-gateway/internal/routing"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 )
 
 // chatCompletionErrorEnvelope 保留聊天契约测试使用的公共错误顶层类型名称。
@@ -27,6 +28,7 @@ func registerChatCompletionRoutes(
 	mux *http.ServeMux,
 	logger *slog.Logger,
 	tokenService *apitoken.Service,
+	usageService *usage.Service,
 	router *routing.Service,
 	streamWriteTimeout time.Duration,
 ) {
@@ -48,7 +50,7 @@ func registerChatCompletionRoutes(
 		}
 
 		// 2. 关键依赖缺失时返回脱敏服务错误。
-		if tokenService == nil || router == nil {
+		if tokenService == nil || usageService == nil || router == nil {
 			logger.Error("chat completion dependencies are unavailable")
 			writeChatCompletionError(
 				w,
@@ -67,7 +69,8 @@ func registerChatCompletionRoutes(
 			writeChatCompletionAuthenticationError(w)
 			return
 		}
-		if _, err := tokenService.Verify(r.Context(), token); err != nil {
+		principal, err := tokenService.Verify(r.Context(), token)
+		if err != nil {
 			if errors.Is(err, apitoken.ErrInvalidAPIToken) {
 				writeChatCompletionAuthenticationError(w)
 				return
@@ -165,8 +168,27 @@ func registerChatCompletionRoutes(
 			)
 			return
 		}
+		// 6. 在任何上游尝试前原子预留本次请求声明的最大输出额度。
+		accounting, err := newUsageLifecycle(
+			r.Context(),
+			usageService,
+			principal,
+			usage.OperationChatCompletions,
+			chatRequest.MaxOutputTokens(),
+		)
+		if err != nil {
+			writeUsageReservationError(
+				w,
+				logger,
+				err,
+				"max_completion_tokens",
+				writeChatCompletionError,
+			)
+			return
+		}
+		defer accounting.releaseDeferred(logger)
 
-		// 6. 流式请求交给路由服务完成候选选择、首事件预读和提交前故障转移。
+		// 7. 流式请求交给路由服务完成候选选择、累计用量结算和逐事件写入。
 		if chatRequest.Streaming() {
 			relayChatCompletionStream(
 				w,
@@ -175,12 +197,13 @@ func registerChatCompletionRoutes(
 				router,
 				chatRequest,
 				streamWriteTimeout,
+				accounting,
 			)
 			return
 		}
 
-		// 7. 非流式请求由路由服务在总预算和最大尝试次数内返回首个成功结果。
-		response, err := router.CreateChatCompletion(r.Context(), chatRequest)
+		// 8. 非流式请求只接受同时通过协议和累计用量校验的最终成功结果。
+		result, err := router.CreateChatCompletionResult(r.Context(), chatRequest)
 		if err != nil {
 			if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
 				return
@@ -188,9 +211,14 @@ func registerChatCompletionRoutes(
 			writeChatCompletionRoutingError(w, logger, err)
 			return
 		}
+		if err := accounting.settle(r.Context(), result); err != nil {
+			logger.Error("chat completion usage settlement failed", "error", err)
+			writeChatCompletionError(w, http.StatusInternalServerError, "gateway request failed", "api_error", "", "internal_error")
+			return
+		}
 
-		// 8. 非流式响应已经完整缓冲和校验，可以安全提交 200。
-		httpx.WriteRawJSON(w, http.StatusOK, response)
+		// 9. 响应在用量提交成功后才写出，避免成功结果脱离额度账本。
+		httpx.WriteRawJSON(w, http.StatusOK, result.Body)
 	})
 }
 
@@ -202,6 +230,7 @@ func relayChatCompletionStream(
 	router *routing.Service,
 	chatRequest routing.ChatRequest,
 	streamWriteTimeout time.Duration,
+	accounting *usageLifecycle,
 ) {
 	// 1. 复用公共 SSE 转发流程，并通过闭包绑定已经完成命名空间解析的请求。
 	relayOpenAIEventStream(
@@ -215,6 +244,7 @@ func relayChatCompletionStream(
 		},
 		knownChatCompletionErrorParam,
 		streamWriteTimeout,
+		accounting.observeStream,
 	)
 }
 

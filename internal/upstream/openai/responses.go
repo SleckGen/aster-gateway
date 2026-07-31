@@ -26,6 +26,10 @@ type ResponseRequest struct {
 	body json.RawMessage
 	// stream 表示上游应返回语义化 Server-Sent Events。
 	stream bool
+	// maxOutputTokens 是调用方声明的可选最大输出令牌数。
+	maxOutputTokens *int64
+	// model 是调用方提供的可选上游模型名。
+	model string
 }
 
 // ResponseValidationError 描述可以安全公开的 Responses 请求字段错误。
@@ -48,6 +52,22 @@ func (e *ResponseValidationError) Error() string {
 func (r ResponseRequest) Streaming() bool {
 	// stream 只能由完成严格布尔校验的解析函数设置。
 	return r.stream
+}
+
+// MaxOutputTokens 返回请求声明的可选最大输出令牌数副本。
+func (r ResponseRequest) MaxOutputTokens() *int64 {
+	// 返回副本，防止调用方修改解析后请求的内部状态。
+	if r.maxOutputTokens == nil {
+		return nil
+	}
+	value := *r.maxOutputTokens
+	return &value
+}
+
+// Model 返回请求中可识别的上游模型名。
+func (r ResponseRequest) Model() string {
+	// 模型缺失时保持空值，由上游现有协议校验决定请求结果。
+	return r.model
 }
 
 // ParseResponseRequest 校验会影响网关控制流的 Responses 请求字段。
@@ -102,10 +122,31 @@ func ParseResponseRequest(body []byte) (ResponseRequest, error) {
 			return ResponseRequest{}, err
 		}
 	}
+	// 4. 可选输出上限必须使用正整数，供额度预留在调用上游前使用。
+	var maxOutputTokens *int64
+	if rawMaxOutput, exists := fields["max_output_tokens"]; exists {
+		var value *int64
+		if err := json.Unmarshal(rawMaxOutput, &value); err != nil || value == nil || *value < 1 {
+			return ResponseRequest{}, newResponseValidationError(
+				"max_output_tokens must be a positive integer",
+				"max_output_tokens",
+				"invalid_value",
+			)
+		}
+		maxOutputTokens = value
+	}
+	// model 只在类型正确且非空时作为结算元数据；原有透明转发契约保持不变。
+	model, _ := requiredJSONString(fields, "model")
+	model = strings.TrimSpace(model)
 
-	// 4. 复用当前受限正文而不重建 DTO，使其他字段继续由上游协议校验。
+	// 5. 复用当前受限正文而不重建 DTO，使其他字段继续由上游协议校验。
 	normalizedBody := json.RawMessage(bytes.TrimSpace(body))
-	return ResponseRequest{body: normalizedBody, stream: streaming}, nil
+	return ResponseRequest{
+		body:            normalizedBody,
+		stream:          streaming,
+		maxOutputTokens: maxOutputTokens,
+		model:           model,
+	}, nil
 }
 
 // CreateResponse 使用渠道 API Key 执行一次非流式 Responses 创建请求。
@@ -267,7 +308,7 @@ func validateResponseObject(body []byte) error {
 func knownResponseParam(name string) bool {
 	// 白名单只包含官方稳定且可能影响请求模式的顶层字段。
 	switch name {
-	case "model", "input", "stream", "stream_options":
+	case "model", "input", "max_output_tokens", "stream", "stream_options":
 		return true
 	default:
 		return false

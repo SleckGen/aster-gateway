@@ -433,7 +433,7 @@ func TestChatCompletionReturnsUnavailableWithoutChannelsAndFailsOver(t *testing.
 			w.Header().Set("Content-Type", "application/json")
 			_, _ = io.WriteString(
 				w,
-				`{"id":"chatcmpl-failover","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"secondary"},"finish_reason":"stop"}]}`,
+				`{"id":"chatcmpl-failover","object":"chat.completion","created":1,"model":"m","choices":[{"index":0,"message":{"role":"assistant","content":"secondary"},"finish_reason":"stop"}],"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}}`,
 			)
 		default:
 			t.Errorf("unexpected upstream path: %s", r.URL.Path)
@@ -493,6 +493,91 @@ func TestChatCompletionReturnsUnavailableWithoutChannelsAndFailsOver(t *testing.
 			primaryCalls.Load(),
 			secondaryCalls.Load(),
 		)
+	}
+}
+
+// TestChatCompletionEnforcesAndSettlesOutputQuota 验证有限令牌在上游前预留并按实际输出结算。
+func TestChatCompletionEnforcesAndSettlesOutputQuota(t *testing.T) {
+	// Arrange：上游成功响应报告实际输出 3，并记录真实调用次数。
+	var calls atomic.Int32
+	upstream := httptest.NewTLSServer(http.HandlerFunc(func(w http.ResponseWriter, _ *http.Request) {
+		calls.Add(1)
+		w.Header().Set("Content-Type", "application/json")
+		_, _ = io.WriteString(w, `{
+			"id":"chatcmpl-quota","object":"chat.completion","created":1,"model":"m",
+			"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":2,"completion_tokens":3,"total_tokens":5}
+		}`)
+	}))
+	t.Cleanup(upstream.Close)
+	openAIClient, err := openaiupstream.NewClient(upstream.Client(), "aster-gateway/test")
+	if err != nil {
+		t.Fatalf("openai.NewClient() error = %v", err)
+	}
+	fixture := newAuthFixtureWithOpenAI(t, openAIClient)
+	limit := int64(5)
+	created, err := fixture.apiTokens.CreateWithQuota(
+		context.Background(),
+		fixture.operator.ID,
+		"limited chat",
+		nil,
+		&limit,
+	)
+	if err != nil {
+		t.Fatalf("CreateWithQuota() error = %v", err)
+	}
+	createChatChannel(t, fixture, "Quota chat", upstream.URL, "test-provider-quota-secret")
+
+	// Assert：缺少输出上限和超过总额度都在访问上游前被拒绝。
+	missing := chatRequest(
+		fixture.handler,
+		http.MethodPost,
+		`{"model":"m","messages":[{"role":"user","content":"hello"}]}`,
+		created.Plaintext,
+		"application/json",
+	)
+	if missing.Code != http.StatusBadRequest ||
+		!strings.Contains(missing.Body.String(), `"code":"max_output_tokens_required"`) {
+		t.Fatalf("missing maximum response = %d %s", missing.Code, missing.Body.String())
+	}
+	exceeded := chatRequest(
+		fixture.handler,
+		http.MethodPost,
+		`{"model":"m","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":6}`,
+		created.Plaintext,
+		"application/json",
+	)
+	if exceeded.Code != http.StatusTooManyRequests || calls.Load() != 0 {
+		t.Fatalf("exceeded response = %d %s, calls = %d", exceeded.Code, exceeded.Body.String(), calls.Load())
+	}
+
+	// Act：上限 4 可以建立预留，成功后仅扣除上游报告的实际输出 3。
+	succeeded := chatRequest(
+		fixture.handler,
+		http.MethodPost,
+		`{"model":"m","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":4}`,
+		created.Plaintext,
+		"application/json",
+	)
+	if succeeded.Code != http.StatusOK || calls.Load() != 1 {
+		t.Fatalf("success response = %d %s, calls = %d", succeeded.Code, succeeded.Body.String(), calls.Load())
+	}
+	loaded, err := fixture.apiTokens.List(context.Background(), fixture.operator.ID)
+	if err != nil || len(loaded) != 1 || loaded[0].OutputTokensRemaining == nil ||
+		loaded[0].OutputTokensUsed != 3 || *loaded[0].OutputTokensRemaining != 2 {
+		t.Fatalf("settled token = %+v, %v", loaded, err)
+	}
+
+	// Assert：实际结算后的下一次预留使用新余额，不会重复采用声明上限计费。
+	afterSettlement := chatRequest(
+		fixture.handler,
+		http.MethodPost,
+		`{"model":"m","messages":[{"role":"user","content":"hello"}],"max_completion_tokens":3}`,
+		created.Plaintext,
+		"application/json",
+	)
+	if afterSettlement.Code != http.StatusTooManyRequests || calls.Load() != 1 {
+		t.Fatalf("post-settlement response = %d %s, calls = %d", afterSettlement.Code, afterSettlement.Body.String(), calls.Load())
 	}
 }
 
@@ -566,7 +651,8 @@ func TestChatCompletionAcceptsRequestAtSizeLimit(t *testing.T) {
 			"object":"chat.completion",
 			"created":1,
 			"model":"m",
-			"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}]
+			"choices":[{"index":0,"message":{"role":"assistant","content":"ok"},"finish_reason":"stop"}],
+			"usage":{"prompt_tokens":1,"completion_tokens":1,"total_tokens":2}
 		}`))
 	}))
 	t.Cleanup(upstream.Close)
@@ -701,6 +787,9 @@ func TestChatCompletionStreamWriteDeadlineResetsBetweenEvents(t *testing.T) {
 		w.(http.Flusher).Flush()
 		time.Sleep(80 * time.Millisecond)
 		_, _ = io.WriteString(w, chatStreamChunk("second-deadline"))
+		w.(http.Flusher).Flush()
+		time.Sleep(80 * time.Millisecond)
+		_, _ = io.WriteString(w, chatStreamUsageChunk())
 		w.(http.Flusher).Flush()
 		time.Sleep(80 * time.Millisecond)
 		_, _ = io.WriteString(w, "data: [DONE]\n\n")

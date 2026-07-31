@@ -2,12 +2,14 @@ package routing
 
 import (
 	"context"
+	"encoding/json"
 	"errors"
 	"strings"
 	"time"
 
 	"aster-gateway/internal/provider"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 )
 
 // ChannelResolver 提供路由所需的轻量候选读取和单渠道按需解密能力。
@@ -108,22 +110,45 @@ func (s *Service) CreateChatCompletion(
 	ctx context.Context,
 	request ChatRequest,
 ) ([]byte, error) {
+	// 保留原始路由入口，由不要求用量的执行路径返回响应正文。
+	result, err := s.createChatCompletion(ctx, request, false)
+	return result.Body, err
+}
+
+// CreateChatCompletionResult 执行聊天请求并返回最终渠道与已校验累计用量。
+func (s *Service) CreateChatCompletionResult(
+	ctx context.Context,
+	request ChatRequest,
+) (Result, error) {
+	// 计量入口要求成功响应必须包含守恒的累计用量。
+	return s.createChatCompletion(ctx, request, true)
+}
+
+// createChatCompletion 复用同一故障转移流程并按需启用成功用量校验。
+func (s *Service) createChatCompletion(
+	ctx context.Context,
+	request ChatRequest,
+	requireUsage bool,
+) (Result, error) {
 	// 1. 非流式入口拒绝空依赖、非法服务商和流式请求。
 	if s == nil ||
 		ctx == nil ||
 		!request.Provider().Valid() ||
 		request.Streaming() {
-		return nil, newError(ErrInvalidRequest, "")
+		return Result{}, newError(ErrInvalidRequest, "")
 	}
 	adapter := s.chatAdapters[request.Provider()]
 	if adapter == nil {
-		return nil, newError(ErrInternal, "")
+		return Result{}, newError(ErrInternal, "")
 	}
 
 	// 2. 通用执行器负责总预算、候选、许可、重试边界和最终错误收敛。
 	return s.executeNonStreaming(
 		ctx,
 		request.Provider(),
+		request.Model(),
+		requireUsage,
+		usage.ParseChatCompletion,
 		func(
 			attemptContext context.Context,
 			channel provider.ResolvedChannel,
@@ -138,21 +163,44 @@ func (s *Service) CreateResponse(
 	ctx context.Context,
 	request openaiupstream.ResponseRequest,
 ) ([]byte, error) {
+	// 保留原始路由入口，由不要求用量的执行路径返回响应正文。
+	result, err := s.createResponse(ctx, request, false)
+	return result.Body, err
+}
+
+// CreateResponseResult 执行 Responses 请求并返回最终渠道与已校验累计用量。
+func (s *Service) CreateResponseResult(
+	ctx context.Context,
+	request openaiupstream.ResponseRequest,
+) (Result, error) {
+	// 计量入口要求成功响应必须包含守恒的累计用量。
+	return s.createResponse(ctx, request, true)
+}
+
+// createResponse 复用同一故障转移流程并按需启用成功用量校验。
+func (s *Service) createResponse(
+	ctx context.Context,
+	request openaiupstream.ResponseRequest,
+	requireUsage bool,
+) (Result, error) {
 	// 1. Responses 保持 OpenAI 专属，且该入口只接受非流式请求。
 	if s == nil || ctx == nil || request.Streaming() {
-		return nil, newError(ErrInvalidRequest, "")
+		return Result{}, newError(ErrInvalidRequest, "")
 	}
 	if s.responses == nil ||
 		s.channels == nil ||
 		s.selector == nil ||
 		s.circuit == nil {
-		return nil, newError(ErrInternal, "")
+		return Result{}, newError(ErrInternal, "")
 	}
 
 	// 2. 复用与聊天相同的候选、熔断和故障转移流程。
 	return s.executeNonStreaming(
 		ctx,
 		provider.KindOpenAI,
+		request.Model(),
+		requireUsage,
+		usage.ParseResponse,
 		func(
 			attemptContext context.Context,
 			channel provider.ResolvedChannel,
@@ -172,8 +220,11 @@ type nonStreamingCall func(
 func (s *Service) executeNonStreaming(
 	parent context.Context,
 	kind provider.Kind,
+	model string,
+	requireUsage bool,
+	parseUsage func([]byte) (usage.Metrics, error),
 	call nonStreamingCall,
-) ([]byte, error) {
+) (Result, error) {
 	// 1. 所有候选读取和上游调用共享同一个总截止上下文。
 	routingContext, cancel := context.WithTimeout(parent, s.totalTimeout)
 	defer cancel()
@@ -181,20 +232,20 @@ func (s *Service) executeNonStreaming(
 	// 2. 候选元数据不含凭据，并在任何解密前形成当前请求独占顺序。
 	candidates, err := s.channels.RouteCandidates(routingContext, kind)
 	if err != nil {
-		return nil, s.classifyRoutingDependencyError(parent, routingContext, err)
+		return Result{}, s.classifyRoutingDependencyError(parent, routingContext, err)
 	}
 	if !candidatesValidFor(candidates, kind) {
 		if stopErr := routingContextStopError(parent, routingContext); stopErr != nil {
-			return nil, stopErr
+			return Result{}, stopErr
 		}
-		return nil, newError(ErrInternal, "")
+		return Result{}, newError(ErrInternal, "")
 	}
 	orderedCandidates, err := s.selector.Order(candidates)
 	if err != nil {
 		if stopErr := routingContextStopError(parent, routingContext); stopErr != nil {
-			return nil, stopErr
+			return Result{}, stopErr
 		}
-		return nil, newError(ErrInternal, "")
+		return Result{}, newError(ErrInternal, "")
 	}
 
 	// 3. 只统计完成渠道解析并即将调用适配器的真实尝试。
@@ -205,7 +256,7 @@ func (s *Service) executeNonStreaming(
 			break
 		}
 		if stopErr := routingContextStopError(parent, routingContext); stopErr != nil {
-			return nil, stopErr
+			return Result{}, stopErr
 		}
 
 		// 4. 熔断拒绝与半开许可竞争失败不消耗真实尝试次数。
@@ -222,7 +273,7 @@ func (s *Service) executeNonStreaming(
 		)
 		if stopErr := routingContextStopError(parent, routingContext); stopErr != nil {
 			permit.Abandon()
-			return nil, stopErr
+			return Result{}, stopErr
 		}
 		if resolveErr != nil {
 			if errors.Is(resolveErr, provider.ErrCredentialUnavailable) {
@@ -235,7 +286,7 @@ func (s *Service) executeNonStreaming(
 				continue
 			}
 			permit.Abandon()
-			return nil, s.classifyRoutingDependencyError(
+			return Result{}, s.classifyRoutingDependencyError(
 				parent,
 				routingContext,
 				resolveErr,
@@ -258,33 +309,68 @@ func (s *Service) executeNonStreaming(
 		response, callErr := call(routingContext, channel)
 		if stopErr := routingContextStopError(parent, routingContext); stopErr != nil {
 			permit.Abandon()
-			return nil, stopErr
+			return Result{}, stopErr
 		}
 		if callErr == nil {
-			permit.Success()
-			return response, nil
+			metrics := usage.Metrics{}
+			if requireUsage {
+				metrics, callErr = parseUsage(response)
+				if callErr != nil {
+					callErr = newError(ErrInvalidResponse, "")
+				}
+			}
+			if callErr == nil {
+				resolvedModel := strings.TrimSpace(model)
+				if resolvedModel == "" {
+					resolvedModel = responseModel(response)
+				}
+				if requireUsage && resolvedModel == "" {
+					callErr = newError(ErrInvalidResponse, "")
+				} else {
+					permit.Success()
+					return Result{
+						Body:      response,
+						Provider:  kind,
+						ChannelID: channel.Channel.ID,
+						Model:     resolvedModel,
+						Usage:     metrics,
+					}, nil
+				}
+			}
 		}
 
 		// 7. 统一分类决定许可终结、是否切换以及最终错误收敛。
 		classified := classifyAdapterError(parent, callErr)
 		finishPermit(permit, classified)
 		if !classified.retry {
-			return nil, classified.err
+			return Result{}, classified.err
 		}
 		failures.Add(classified.err)
 	}
 
 	// 8. 无实际尝试、全熔断或可切换失败耗尽时返回顺序无关的稳定结果。
 	if stopErr := routingContextStopError(parent, routingContext); stopErr != nil {
-		return nil, stopErr
+		return Result{}, stopErr
 	}
 	if attempts == 0 {
 		if failures.kind != nil {
-			return nil, failures.Final()
+			return Result{}, failures.Final()
 		}
-		return nil, newError(ErrNoAvailableChannel, "")
+		return Result{}, newError(ErrNoAvailableChannel, "")
 	}
-	return nil, failures.Final()
+	return Result{}, failures.Final()
+}
+
+// responseModel 从最终成功响应中读取可选模型名作为请求缺省时的审计值。
+func responseModel(body []byte) string {
+	// 只读取固定 model 字段，解析失败由调用方归类为无效成功响应。
+	var envelope struct {
+		Model string `json:"model"`
+	}
+	if err := json.Unmarshal(body, &envelope); err != nil {
+		return ""
+	}
+	return strings.TrimSpace(envelope.Model)
 }
 
 // candidatesValidFor 验证候选都严格属于当前请求已经确定的服务商。

@@ -7,6 +7,7 @@ import (
 	anthropicupstream "aster-gateway/internal/upstream/anthropic"
 	geminiupstream "aster-gateway/internal/upstream/gemini"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 )
 
 // UpstreamStream 是路由编排所需的最小供应商流接口。
@@ -89,7 +90,12 @@ func (a *openAIAdapter) OpenStream(
 	if err != nil {
 		return nil, err
 	}
-	return &openAIStream{stream: stream}, nil
+	return &openAIStream{
+		stream:        stream,
+		operation:     usage.OperationChatCompletions,
+		suppressUsage: !request.IncludeUsage(),
+		model:         request.Model(),
+	}, nil
 }
 
 // anthropicAdapter 组合 Anthropic 非流式与独立流式客户端。
@@ -148,7 +154,11 @@ func (a *anthropicAdapter) OpenStream(
 	if err != nil {
 		return nil, err
 	}
-	return &anthropicStream{stream: stream}, nil
+	return &anthropicStream{
+		stream:        stream,
+		suppressUsage: !request.IncludeUsage(),
+		model:         request.Model(),
+	}, nil
 }
 
 // geminiAdapter 组合 Gemini 非流式与独立流式客户端。
@@ -207,7 +217,11 @@ func (a *geminiAdapter) OpenStream(
 	if err != nil {
 		return nil, err
 	}
-	return &geminiStream{stream: stream}, nil
+	return &geminiStream{
+		stream:        stream,
+		suppressUsage: !request.IncludeUsage(),
+		model:         request.Model(),
+	}, nil
 }
 
 // openAIResponseAdapter 把 OpenAI 客户端映射为 Responses 专属适配器。
@@ -252,13 +266,25 @@ func (a *openAIResponseAdapter) OpenStream(
 	if err != nil {
 		return nil, err
 	}
-	return &openAIStream{stream: stream}, nil
+	return &openAIStream{
+		stream:    stream,
+		operation: usage.OperationResponses,
+		model:     request.Model(),
+	}, nil
 }
 
 // openAIStream 把 OpenAI 名义事件类型转换为路由事件。
 type openAIStream struct {
 	// stream 是当前包装器独占的 OpenAI 流。
 	stream *openaiupstream.EventStream
+	// operation 决定事件使用聊天还是 Responses 用量结构。
+	operation usage.Operation
+	// suppressUsage 表示聊天独立用量事件只供内部结算。
+	suppressUsage bool
+	// model 是请求阶段已经确定的实际上游模型名。
+	model string
+	// hasUsage 表示聊天流已经收到可结算的累计用量块。
+	hasUsage bool
 }
 
 // Next 返回下一个 OpenAI 事件的供应商无关表示。
@@ -271,7 +297,35 @@ func (s *openAIStream) Next() (StreamEvent, error) {
 	if err != nil {
 		return StreamEvent{}, err
 	}
-	return StreamEvent{Bytes: event.Bytes, Done: event.Done}, nil
+	routedEvent := StreamEvent{Bytes: event.Bytes, Done: event.Done, Model: s.model}
+	// 2. 按公共操作解析用量，任何缺失或畸形累计计数都视为无效成功流。
+	switch s.operation {
+	case usage.OperationChatCompletions:
+		parsed, err := usage.ParseChatStreamEvent(event.Bytes)
+		if err != nil {
+			return StreamEvent{}, newError(ErrInvalidResponse, "")
+		}
+		routedEvent.Usage = parsed.Metrics
+		routedEvent.Suppress = parsed.UsageOnly && s.suppressUsage
+		if parsed.Metrics != nil {
+			s.hasUsage = true
+		}
+		if event.Done && !s.hasUsage {
+			return StreamEvent{}, newError(ErrInvalidResponse, "")
+		}
+	case usage.OperationResponses:
+		parsed, err := usage.ParseResponseStreamEvent(event.Bytes)
+		if err != nil {
+			return StreamEvent{}, newError(ErrInvalidResponse, "")
+		}
+		routedEvent.Usage = parsed.Metrics
+		if parsed.Model != "" {
+			routedEvent.Model = parsed.Model
+		}
+	default:
+		return StreamEvent{}, newError(ErrInvalidResponse, "")
+	}
+	return routedEvent, nil
 }
 
 // Close 关闭 OpenAI 上游流。
@@ -287,6 +341,12 @@ func (s *openAIStream) Close() error {
 type anthropicStream struct {
 	// stream 是当前包装器独占的 Anthropic 流。
 	stream *anthropicupstream.MessageStream
+	// suppressUsage 表示独立用量事件仅供内部结算。
+	suppressUsage bool
+	// model 是已经去除命名空间的上游模型名。
+	model string
+	// hasUsage 表示转换流已经收到可结算的累计用量块。
+	hasUsage bool
 }
 
 // Next 返回下一个 Anthropic 转换事件的供应商无关表示。
@@ -299,7 +359,7 @@ func (s *anthropicStream) Next() (StreamEvent, error) {
 	if err != nil {
 		return StreamEvent{}, err
 	}
-	return StreamEvent{Bytes: event.Bytes, Done: event.Done}, nil
+	return meteredChatStreamEvent(event.Bytes, event.Done, s.suppressUsage, s.model, &s.hasUsage)
 }
 
 // Close 关闭 Anthropic 上游流。
@@ -315,6 +375,12 @@ func (s *anthropicStream) Close() error {
 type geminiStream struct {
 	// stream 是当前包装器独占的 Gemini 流。
 	stream *geminiupstream.GenerateContentStream
+	// suppressUsage 表示独立用量事件仅供内部结算。
+	suppressUsage bool
+	// model 是已经去除命名空间的上游模型名。
+	model string
+	// hasUsage 表示转换流已经收到可结算的累计用量块。
+	hasUsage bool
 }
 
 // Next 返回下一个 Gemini 转换事件的供应商无关表示。
@@ -327,7 +393,36 @@ func (s *geminiStream) Next() (StreamEvent, error) {
 	if err != nil {
 		return StreamEvent{}, err
 	}
-	return StreamEvent{Bytes: event.Bytes, Done: event.Done}, nil
+	return meteredChatStreamEvent(event.Bytes, event.Done, s.suppressUsage, s.model, &s.hasUsage)
+}
+
+// meteredChatStreamEvent 为转换型聊天流提取累计用量并标记内部事件。
+func meteredChatStreamEvent(
+	bytes []byte,
+	done bool,
+	suppressUsage bool,
+	model string,
+	hasUsage *bool,
+) (StreamEvent, error) {
+	// 1. 转换器统一输出 OpenAI 聊天事件，因此复用同一严格解析器。
+	parsed, err := usage.ParseChatStreamEvent(bytes)
+	if err != nil {
+		return StreamEvent{}, newError(ErrInvalidResponse, "")
+	}
+	if parsed.Metrics != nil {
+		*hasUsage = true
+	}
+	if done && !*hasUsage {
+		return StreamEvent{}, newError(ErrInvalidResponse, "")
+	}
+	// 2. 只有独立用量块会在调用方未请求时隐藏，普通内容始终透传。
+	return StreamEvent{
+		Bytes:    bytes,
+		Done:     done,
+		Usage:    parsed.Metrics,
+		Suppress: parsed.UsageOnly && suppressUsage,
+		Model:    model,
+	}, nil
 }
 
 // Close 关闭 Gemini 上游流。

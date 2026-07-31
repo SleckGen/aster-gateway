@@ -19,6 +19,7 @@ import (
 	"aster-gateway/internal/routing"
 	"aster-gateway/internal/storage/sqlstore"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 	"golang.org/x/crypto/bcrypt"
 )
 
@@ -160,6 +161,10 @@ func newAuthFixtureWithRouterFactory(
 	if err != nil {
 		t.Fatalf("new API token service: %v", err)
 	}
+	usageService, err := usage.NewService(database, usage.Options{ReservationTTL: 15 * time.Minute})
+	if err != nil {
+		t.Fatalf("new usage service: %v", err)
+	}
 	protector, err := credential.New([]byte("0123456789abcdef0123456789abcdef"), nil)
 	if err != nil {
 		t.Fatalf("new credential cipher: %v", err)
@@ -199,6 +204,7 @@ func newAuthFixtureWithRouterFactory(
 		Readiness:        database,
 		Identity:         service,
 		APITokens:        apiTokens,
+		Usage:            usageService,
 		ProviderChannels: providerChannels,
 		OpenAI:           openAIClient,
 		Router:           router,

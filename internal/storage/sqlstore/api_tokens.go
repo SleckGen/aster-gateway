@@ -23,6 +23,9 @@ const apiTokenColumns = `
 	t.last_used_at,
 	t.created_at,
 	t.revoked_at,
+	t.output_token_limit,
+	t.output_tokens_used,
+	t.output_tokens_reserved,
 	u.status
 `
 
@@ -31,9 +34,9 @@ func (s *Store) CreateAPIToken(ctx context.Context, token apitoken.Token) (apito
 	// 1. 使用 INSERT ... SELECT 在单条语句中确认所属用户仍然启用。
 	result, err := s.db.ExecContext(ctx, `
 		INSERT INTO api_tokens (
-			id, user_id, name, prefix, secret_hash, status, expires_at
+			id, user_id, name, prefix, secret_hash, status, expires_at, output_token_limit
 		)
-		SELECT ?, ?, ?, ?, ?, ?, ?
+		SELECT ?, ?, ?, ?, ?, ?, ?, ?
 		FROM users
 		WHERE id = ? AND status = ?
 	`,
@@ -44,6 +47,7 @@ func (s *Store) CreateAPIToken(ctx context.Context, token apitoken.Token) (apito
 		token.SecretHash,
 		token.Status,
 		token.ExpiresAt,
+		token.OutputTokenLimit,
 		token.UserID,
 		identity.StatusActive,
 	)
@@ -60,6 +64,67 @@ func (s *Store) CreateAPIToken(ctx context.Context, token apitoken.Token) (apito
 	}
 	// 3. 重新读取数据库生成的创建时间和关联用户状态。
 	return s.APITokenByID(ctx, token.ID)
+}
+
+// UpdateAPITokenQuota 清理过期预留并在同一事务中更新令牌输出额度。
+func (s *Store) UpdateAPITokenQuota(
+	ctx context.Context,
+	id string,
+	outputTokenLimit *int64,
+	now time.Time,
+) (apitoken.Token, error) {
+	// 1. 事务把过期租约释放、并发预留检查和额度更新绑定为一个写入单元。
+	tx, err := s.db.BeginTx(ctx, nil)
+	if err != nil {
+		return apitoken.Token{}, fmt.Errorf("begin API token quota update: %w", err)
+	}
+	defer func() { _ = tx.Rollback() }()
+	if err := cleanupExpiredUsageReservationsTx(ctx, tx, id, now); err != nil {
+		return apitoken.Token{}, err
+	}
+
+	// 2. 读取当前聚合计数器，并把不存在与额度冲突区分开。
+	var used int64
+	var reserved int64
+	if err := tx.QueryRowContext(ctx, `
+		SELECT output_tokens_used, output_tokens_reserved
+		FROM api_tokens
+		WHERE id = ?
+	`, id).Scan(&used, &reserved); err != nil {
+		if errors.Is(err, sql.ErrNoRows) {
+			return apitoken.Token{}, apitoken.ErrTokenNotFound
+		}
+		return apitoken.Token{}, fmt.Errorf("read API token quota counters: %w", err)
+	}
+	if outputTokenLimit != nil && (used > *outputTokenLimit || reserved > *outputTokenLimit-used) {
+		return apitoken.Token{}, apitoken.ErrQuotaConflict
+	}
+
+	// 3. 从无限改为有限额度时，不允许遗留没有声明输出上限的活动请求。
+	if outputTokenLimit != nil {
+		var unboundedReservations int
+		if err := tx.QueryRowContext(ctx, `
+			SELECT COUNT(*)
+			FROM usage_records
+			WHERE api_token_id = ? AND status = 'reserved' AND max_output_tokens IS NULL
+		`, id).Scan(&unboundedReservations); err != nil {
+			return apitoken.Token{}, fmt.Errorf("count unbounded usage reservations: %w", err)
+		}
+		if unboundedReservations > 0 {
+			return apitoken.Token{}, apitoken.ErrQuotaConflict
+		}
+	}
+
+	// 4. 聚合计数器已经满足下界后写入新额度并提交事务。
+	if _, err := tx.ExecContext(ctx, `
+		UPDATE api_tokens SET output_token_limit = ? WHERE id = ?
+	`, outputTokenLimit, id); err != nil {
+		return apitoken.Token{}, fmt.Errorf("update API token output limit: %w", err)
+	}
+	if err := tx.Commit(); err != nil {
+		return apitoken.Token{}, fmt.Errorf("commit API token quota update: %w", err)
+	}
+	return s.APITokenByID(ctx, id)
 }
 
 // APITokenByID 查询令牌元数据并联结所属用户当前状态。
@@ -175,6 +240,7 @@ func scanAPIToken(source scanner) (apitoken.Token, error) {
 	var expiresAt sql.NullTime
 	var lastUsedAt sql.NullTime
 	var revokedAt sql.NullTime
+	var outputTokenLimit sql.NullInt64
 	if err := source.Scan(
 		&token.ID,
 		&token.UserID,
@@ -186,6 +252,9 @@ func scanAPIToken(source scanner) (apitoken.Token, error) {
 		&lastUsedAt,
 		&token.CreatedAt,
 		&revokedAt,
+		&outputTokenLimit,
+		&token.OutputTokensUsed,
+		&token.OutputTokensReserved,
 		&token.OwnerStatus,
 	); err != nil {
 		// 将 database/sql 未找到错误转换为令牌领域错误。
@@ -198,6 +267,12 @@ func scanAPIToken(source scanner) (apitoken.Token, error) {
 	token.ExpiresAt = nullableTime(expiresAt)
 	token.LastUsedAt = nullableTime(lastUsedAt)
 	token.RevokedAt = nullableTime(revokedAt)
+	if outputTokenLimit.Valid {
+		limit := outputTokenLimit.Int64
+		remaining := limit - token.OutputTokensUsed - token.OutputTokensReserved
+		token.OutputTokenLimit = &limit
+		token.OutputTokensRemaining = &remaining
+	}
 	return token, nil
 }
 

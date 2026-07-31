@@ -1,6 +1,8 @@
 package app
 
 import (
+	"bytes"
+	"encoding/json"
 	"errors"
 	"log/slog"
 	"net/http"
@@ -21,6 +23,8 @@ type createAPITokenRequest struct {
 	Name string `json:"name"`
 	// ExpiresAt 是可选的令牌失效时间。
 	ExpiresAt *time.Time `json:"expires_at"`
+	// OutputTokenLimit 是可选的令牌全生命周期输出额度；null 表示无限。
+	OutputTokenLimit *int64 `json:"output_token_limit"`
 }
 
 // createAPITokenResponse 包含只出现一次的完整令牌和公开元数据。
@@ -35,6 +39,12 @@ type createAPITokenResponse struct {
 type apiTokensResponse struct {
 	// Data 是按稳定顺序返回的令牌集合。
 	Data []apitoken.Token `json:"data"`
+}
+
+// updateAPITokenQuotaRequest 保存额度更新字段的原始 JSON，以区分缺失与显式 null。
+type updateAPITokenQuotaRequest struct {
+	// OutputTokenLimit 是有限正整数或表示无限额度的 null。
+	OutputTokenLimit json.RawMessage `json:"output_token_limit"`
 }
 
 // registerAPITokenRoutes 注册管理员 API 令牌创建、列表和撤销接口。
@@ -75,7 +85,13 @@ func registerAPITokenRoutes(
 					return
 				}
 				// created.Plaintext 只允许进入本次创建响应。
-				created, err := tokenService.Create(r.Context(), request.UserID, request.Name, request.ExpiresAt)
+				created, err := tokenService.CreateWithQuota(
+					r.Context(),
+					request.UserID,
+					request.Name,
+					request.ExpiresAt,
+					request.OutputTokenLimit,
+				)
 				if err != nil {
 					writeAPITokenError(w, logger, err)
 					return
@@ -94,27 +110,63 @@ func registerAPITokenRoutes(
 		}
 	})
 
-	// 2. 成员路由只支持 DELETE，并复用后台 JWT 与管理员校验。
-	mux.HandleFunc("/api/v1/admin/api-tokens/", method(http.MethodDelete,
-		authenticate(logger, identityService, requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
+	// 2. 成员路由分派令牌撤销与额度更新，并复用后台 JWT 与管理员校验。
+	mux.HandleFunc("/api/v1/admin/api-tokens/", authenticate(logger, identityService,
+		requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
 			if tokenService == nil {
 				httpx.WriteError(w, errors.New("API token service is unavailable"))
 				return
 			}
-			// id 从固定路径前缀后提取，额外层级一律视为不存在。
-			id := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/api-tokens/")
-			if id == "" || strings.Contains(id, "/") {
+			// 3. 解析固定的一层令牌 ID 和可选 quota 子资源。
+			memberPath := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/api-tokens/")
+			parts := strings.Split(memberPath, "/")
+			if len(parts) < 1 || len(parts) > 2 || parts[0] == "" || (len(parts) == 2 && parts[1] != "quota") {
 				httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeTokenNotFound, "API token not found"))
 				return
 			}
-			if err := tokenService.Revoke(r.Context(), id); err != nil {
+			id := parts[0]
+			if len(parts) == 1 {
+				if r.Method != http.MethodDelete {
+					w.Header().Set("Allow", http.MethodDelete)
+					httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+					return
+				}
+				if err := tokenService.Revoke(r.Context(), id); err != nil {
+					writeAPITokenError(w, logger, err)
+					return
+				}
+				// 成功撤销不返回响应体，重复撤销同样返回 204。
+				w.WriteHeader(http.StatusNoContent)
+				return
+			}
+
+			// 4. quota 子资源只支持 PUT，并要求显式提供可为 null 的额度字段。
+			if r.Method != http.MethodPut {
+				w.Header().Set("Allow", http.MethodPut)
+				httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+				return
+			}
+			var request updateAPITokenQuotaRequest
+			if err := httpx.DecodeJSON(w, r, &request); err != nil || len(request.OutputTokenLimit) == 0 {
+				httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "output_token_limit is required"))
+				return
+			}
+			var outputTokenLimit *int64
+			if !bytes.Equal(bytes.TrimSpace(request.OutputTokenLimit), []byte("null")) {
+				var value int64
+				if err := json.Unmarshal(request.OutputTokenLimit, &value); err != nil {
+					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "output_token_limit must be an integer or null"))
+					return
+				}
+				outputTokenLimit = &value
+			}
+			token, err := tokenService.SetQuota(r.Context(), id, outputTokenLimit)
+			if err != nil {
 				writeAPITokenError(w, logger, err)
 				return
 			}
-			// 成功撤销不返回响应体，重复撤销同样返回 204。
-			w.WriteHeader(http.StatusNoContent)
-		})),
-	))
+			httpx.WriteJSON(w, http.StatusOK, token)
+		})))
 }
 
 // writeAPITokenError 把令牌领域错误映射为稳定管理 API 契约。
@@ -127,6 +179,8 @@ func writeAPITokenError(w http.ResponseWriter, logger *slog.Logger, err error) {
 		httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeTokenOwnerUnavailable, "token owner is unavailable"))
 	case errors.Is(err, apitoken.ErrTokenNotFound):
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeTokenNotFound, "API token not found"))
+	case errors.Is(err, apitoken.ErrQuotaConflict):
+		httpx.WriteError(w, apierror.New(http.StatusConflict, apierror.CodeTokenQuotaConflict, "output token quota conflicts with current usage"))
 	case errors.As(err, &validationErr):
 		httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, validationErr.Message))
 	default:

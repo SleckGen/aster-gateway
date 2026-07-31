@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；用量结算与额度管理将在后续能力设计完成后逐步实现。
+目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；模型调用同时具备输出额度预留、累计用量结算、失败释放和管理端用量查询能力。
 
 ## 项目结构
 
@@ -20,6 +20,7 @@ internal/identity/ 用户、密码、JWT 与认证服务
 internal/provider/ 服务商渠道领域
 internal/storage/ 数据库连接与迁移
 internal/upstream/ 官方上游协议适配器
+internal/usage/   用量解析、额度预留与幂等结算
 frontend/         React 和 TypeScript 前端应用
 .github/          持续集成配置
 ```
@@ -78,6 +79,7 @@ curl http://127.0.0.1:8080/readyz
 | `ROUTING_FAILURE_THRESHOLD` | `3` | 普通渠道健康故障触发熔断前允许的连续失败次数，允许 1 到 20 |
 | `ROUTING_OPEN_DURATION` | `30s` | 普通故障或认证失败后的渠道熔断时长，允许 1 秒到 10 分钟 |
 | `ROUTING_RATE_LIMIT_DURATION` | `10s` | 渠道受到上游限流后的独立冷却时长，允许 1 秒到 10 分钟 |
+| `USAGE_RESERVATION_TTL` | `15m` | 未结算输出预留的崩溃恢复租约，允许 1 分钟到 1 小时，且必须覆盖路由总预算与最长流生命周期之和 |
 
 配置在服务启动前统一校验。可以复制 `.env.example` 查看完整示例；程序不会自动读取 `.env` 文件，需要由终端、容器或部署平台注入环境变量。
 
@@ -120,6 +122,8 @@ docker run --rm -p 8080:8080 \
 | `GET` | `/api/v1/admin/api-tokens` | `admin` | 列出下游 API 令牌元数据 |
 | `POST` | `/api/v1/admin/api-tokens` | `admin` | 创建下游 API 令牌 |
 | `DELETE` | `/api/v1/admin/api-tokens/{id}` | `admin` | 幂等撤销下游 API 令牌 |
+| `PUT` | `/api/v1/admin/api-tokens/{id}/quota` | `admin` | 设置全生命周期输出令牌额度；`null` 表示无限 |
+| `GET` | `/api/v1/admin/usage` | `admin` | 查询已结算用量，可按 `user_id`、`api_token_id` 和 `limit` 筛选 |
 | `GET` | `/api/v1/admin/channels` | `admin` | 列出服务商渠道公开元数据 |
 | `POST` | `/api/v1/admin/channels` | `admin` | 创建渠道并加密保存凭据 |
 | `PATCH` | `/api/v1/admin/channels/{id}/status` | `admin` | 启用或禁用渠道 |
@@ -129,7 +133,7 @@ docker run --rm -p 8080:8080 \
 
 受保护接口使用 `Authorization: Bearer <access_token>`。访问令牌是短期 JWT；服务会在每次请求中重新确认数据库用户仍处于启用状态。
 
-下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口只返回公开前缀、状态、过期时间和使用时间。请在创建后立即把完整令牌保存到安全的密钥管理系统。
+下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口返回公开前缀、状态、过期时间、使用时间以及输出额度的上限、已用、预留和剩余计数。创建令牌时可通过 `output_token_limit` 设置全生命周期额度，省略或传 `null` 表示无限。请在创建后立即把完整令牌保存到安全的密钥管理系统。
 
 服务商渠道凭据使用 AES-256-GCM 认证加密后保存。管理接口只返回 `credential_configured`，不提供读取凭据明文或密文的能力。当前可保存 `openai`、`anthropic` 和 `gemini` 三类渠道；新渠道默认禁用，管理员确认配置后才能显式启用。渠道 `priority` 允许 `0..1000` 且数值越小越优先，`weight` 允许 `1..1000` 并决定同优先级渠道的相对首选概率；两者默认均为 `100`。
 
@@ -157,7 +161,8 @@ curl http://127.0.0.1:8080/v1/chat/completions \
         "role": "user",
         "content": "请用一句话介绍 Aster Gateway"
       }
-    ]
+    ],
+    "max_completion_tokens": 1024
   }'
 ```
 
@@ -191,6 +196,7 @@ curl http://127.0.0.1:8080/v1/responses \
   -d '{
     "model": "gpt-4.1-mini",
     "input": "请用一句话介绍 Aster Gateway",
+    "max_output_tokens": 1024,
     "store": false
   }'
 ```
@@ -204,6 +210,7 @@ curl -N http://127.0.0.1:8080/v1/responses \
   -d '{
     "model": "gpt-4.1-mini",
     "input": "请逐步说明 Responses API 的事件流",
+    "max_output_tokens": 1024,
     "store": false,
     "stream": true,
     "stream_options": {
@@ -215,8 +222,10 @@ curl -N http://127.0.0.1:8080/v1/responses \
 当前转发契约：
 
 - `stream` 省略或设为 `false` 时返回完整 JSON；设为 `true` 时返回 `text/event-stream`。
+- 有限额度令牌必须在 Chat Completions 中声明 `max_completion_tokens` 或 `max_tokens`，在 Responses 中声明 `max_output_tokens`。网关会在访问上游前预留该上限，成功后只扣除最终有效尝试报告的实际输出，失败或租约到期会释放预留。
 - 没有保留模型前缀的 Chat Completions 请求保留最低校验后的 OpenAI 原始 JSON；Anthropic 与 Gemini 请求使用严格的供应商无关模型规范化和协议转换。
 - Chat Completions 保留 `chat.completion.chunk`、最终用量块和 `data: [DONE]`；Responses 保留带 `type` 的语义事件，不使用 `[DONE]`。
+- 流式聊天内部始终向上游请求累计用量；调用方未设置 `stream_options.include_usage` 时，独立用量块只用于结算而不会写入下游响应。Responses 从终止事件的 `response.usage` 完成结算。
 - `stream_options` 只允许用于流式请求。Chat Completions 校验 `include_usage` 和 `include_obfuscation`；Responses 校验 `include_obfuscation`，未知扩展字段保持透明。
 - 两个接口的请求体和非流式成功响应上限均为 16 MiB。Chat Completions 单个 SSE 事件上限为 2 MiB；Responses 最终事件可能携带完整对象，因此单事件上限为 16 MiB。
 - OpenAI 路径中的 `input`、`messages`、`tools`、`tool_choice`、多模态内容、结构化输出、状态引用和其他官方扩展字段以原始 JSON 语义转发；Anthropic 与 Gemini 路径只接受能够由当前规范化层无损转换的字段。
@@ -240,11 +249,13 @@ OpenAI 官方说明 Responses 默认会存储。Aster Gateway 不会静默插入
 | ---: | --- | --- |
 | `401` | `invalid_api_key` | 下游 API Token 缺失、无效、过期或已撤销 |
 | `400` | `invalid_request` / `invalid_type` / `unsupported_value` | 请求字段不合法或流式选项与请求模式不匹配 |
+| `400` | `max_output_tokens_required` | 有限额度令牌的请求没有声明最大输出令牌数 |
 | `413` | `request_too_large` | 请求正文超过 16 MiB |
 | `409` | `provider_operation_unsupported` | 当前渠道协议不支持所请求的管理操作 |
 | `503` | `provider_unavailable` | 没有可用渠道，或候选均处于熔断或限流冷却状态 |
 | `400` | `provider_rejected_request` | 上游拒绝模型或调用参数 |
 | `429` | `provider_rate_limited` | 上游触发限流 |
+| `429` | `insufficient_quota` | API 令牌剩余输出额度不足以建立本次预留 |
 | `502` | `provider_authentication_failed` / `provider_unavailable` | 上游凭据或服务异常 |
 | `504` | `provider_timeout` | 上游请求超过配置时限 |
 
@@ -291,6 +302,7 @@ make check
 - 登录、当前用户和管理员用户管理接口。
 - 下游 API 令牌创建、验证、列出、过期检查与幂等撤销。
 - API 令牌仅一次展示，数据库只保存不可逆摘要。
+- API 令牌全生命周期输出额度、并发预留计数器和剩余额度派生值。
 - 服务商渠道创建、列表、启停和凭据轮换。
 - 上游凭据 AES-256-GCM 认证加密及渠道上下文绑定。
 - OpenAI 官方 API Key 鉴权和实时模型发现。
@@ -300,6 +312,8 @@ make check
 - 使用下游 API Token 的 Chat Completions 与 Responses 公共接口，均支持非流式和 SSE 流式调用。
 - OpenAI 路径透明转发兼容字段，Anthropic 与 Gemini 路径严格转换工具调用和受支持的多模态内容。
 - 同协议优先级、加权选择、提交前故障转移和并发安全的内存熔断。
+- 最终有效尝试的输入、输出和总令牌用量记录，以及预留、结算、释放三态持久化。
+- 幂等结算、并发防超额、过期租约回收和管理端用量筛选接口。
 - 上下游凭据隔离，以及只对实际选中渠道进行凭据解密。
 - 请求、非流式响应与 SSE 单事件大小限制，以及 OpenAI 形状错误响应。
 - SSE 完整事件校验与逐事件刷新；Chat Completions 支持 `[DONE]` 及最终用量块，Responses 支持语义化终止事件。
@@ -314,7 +328,7 @@ make check
 
 当前能力允许管理员保存明确授权的模型服务商 API 凭据，并通过下游 API Token 发起非流式或 SSE 流式 Chat Completions 与 Responses 请求；不包含消费者账号转换或账号池。下游 API Token 只授权应用调用网关，不代表任何上游模型账户。上游凭据只在请求生命周期内解密，并替换下游 Authorization 后发送。
 
-Responses 的 `store`、`previous_response_id` 和会话相关字段会按原始 JSON 透明转发，网关目前不会把上游响应资源的所有权绑定到具体下游令牌。只应向受信任的调用方开放该接口；不需要上游存储时应显式设置 `"store": false`。主密钥轮换、完整 SSRF 防护、响应资源生命周期隔离、调用审计和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
+Responses 的 `store`、`previous_response_id` 和会话相关字段会按原始 JSON 透明转发，网关目前不会把上游响应资源的所有权绑定到具体下游令牌。只应向受信任的调用方开放该接口；不需要上游存储时应显式设置 `"store": false`。主密钥轮换、完整 SSRF 防护、响应资源生命周期隔离、请求内容审计和流量限制尚未实现；在这些安全控制完成前，不要把服务直接暴露到不可信公网。
 
 ## 开发方式
 

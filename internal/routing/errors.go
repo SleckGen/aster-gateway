@@ -87,7 +87,8 @@ func knownErrorParam(param string) bool {
 		"tool_choice",
 		"parallel_tool_calls",
 		"metadata",
-		"input":
+		"input",
+		"max_output_tokens":
 		return true
 	default:
 		return false

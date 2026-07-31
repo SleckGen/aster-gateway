@@ -58,6 +58,7 @@ func TestLoadOverrides(t *testing.T) {
 		"ROUTING_FAILURE_THRESHOLD":    "7",
 		"ROUTING_OPEN_DURATION":        "2m",
 		"ROUTING_RATE_LIMIT_DURATION":  "45s",
+		"USAGE_RESERVATION_TTL":        "17m",
 		"HTTP_ADDR":                    "0.0.0.0:9000",
 		"HTTP_SHUTDOWN_TIMEOUT":        "15s",
 		"LOG_LEVEL":                    "debug",
@@ -350,6 +351,43 @@ func TestLoadValidatesRoutingConfiguration(t *testing.T) {
 	}
 
 	// 逐项加载错误配置，确保服务启动前返回稳定聚合错误。
+	for _, test := range tests {
+		t.Run(test.name, func(t *testing.T) {
+			_, err := Load(func(key string) (string, bool) {
+				value, ok := test.values[key]
+				return value, ok
+			})
+			if err == nil || !strings.Contains(err.Error(), test.expected) {
+				t.Fatalf("Load() error = %v, want %s", err, test.expected)
+			}
+		})
+	}
+}
+
+// TestLoadValidatesUsageReservationTTL 验证用量租约范围和生命周期覆盖关系。
+func TestLoadValidatesUsageReservationTTL(t *testing.T) {
+	// tests 覆盖解析失败、绝对边界和短于路由加最长流三类错误。
+	tests := []struct {
+		// name 是子测试名称。
+		name string
+		// values 是本次加载使用的环境覆盖。
+		values map[string]string
+		// expected 是错误中必须出现的稳定定位内容。
+		expected string
+	}{
+		{name: "parse", values: map[string]string{"USAGE_RESERVATION_TTL": "later"}, expected: "USAGE_RESERVATION_TTL"},
+		{name: "too short", values: map[string]string{"USAGE_RESERVATION_TTL": "30s"}, expected: "between 1m and 1h"},
+		{name: "too long", values: map[string]string{"USAGE_RESERVATION_TTL": "61m"}, expected: "between 1m and 1h"},
+		{
+			name: "does not cover request",
+			values: map[string]string{
+				"PROVIDER_STREAM_MAX_DURATION": "12m",
+				"ROUTING_TOTAL_TIMEOUT":        "1m",
+				"USAGE_RESERVATION_TTL":        "12m",
+			},
+			expected: "must cover ROUTING_TOTAL_TIMEOUT plus PROVIDER_STREAM_MAX_DURATION",
+		},
+	}
 	for _, test := range tests {
 		t.Run(test.name, func(t *testing.T) {
 			_, err := Load(func(key string) (string, bool) {

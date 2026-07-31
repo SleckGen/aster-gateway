@@ -92,6 +92,35 @@ func (s *memoryStore) MarkAPITokenUsed(_ context.Context, id string, usedAt time
 	return nil
 }
 
+// UpdateAPITokenQuota 模拟清理完成后的原子额度更新。
+func (s *memoryStore) UpdateAPITokenQuota(
+	_ context.Context,
+	id string,
+	outputTokenLimit *int64,
+	_ time.Time,
+) (Token, error) {
+	// 1. 不存在的令牌返回与真实仓储一致的领域错误。
+	token, ok := s.tokens[id]
+	if !ok {
+		return Token{}, ErrTokenNotFound
+	}
+	// 2. 有限额度不得低于当前已用量与预留量之和。
+	if outputTokenLimit != nil &&
+		(token.OutputTokensUsed > *outputTokenLimit ||
+			token.OutputTokensReserved > *outputTokenLimit-token.OutputTokensUsed) {
+		return Token{}, ErrQuotaConflict
+	}
+	token.OutputTokenLimit = cloneOutputTokenLimit(outputTokenLimit)
+	if outputTokenLimit == nil {
+		token.OutputTokensRemaining = nil
+	} else {
+		remaining := *outputTokenLimit - token.OutputTokensUsed - token.OutputTokensReserved
+		token.OutputTokensRemaining = &remaining
+	}
+	s.tokens[id] = token
+	return token, nil
+}
+
 // TestCreateVerifyAndRevokeLifecycle 验证令牌核心生命周期和公开 JSON 脱敏。
 func TestCreateVerifyAndRevokeLifecycle(t *testing.T) {
 	// Arrange：固定时钟和随机字节，创建可重复测试服务。

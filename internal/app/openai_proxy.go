@@ -15,6 +15,9 @@ import (
 // openAIStreamOpener 打开一次已经完成路由和首事件预读的兼容事件流。
 type openAIStreamOpener func(context.Context) (*routing.Stream, error)
 
+// openAIStreamObserver 在事件写入下游前执行内部计量等生命周期动作。
+type openAIStreamObserver func(*routing.Stream, routing.StreamEvent) error
+
 // openAIErrorEnvelope 是兼容 OpenAI 客户端的公开错误响应顶层结构。
 type openAIErrorEnvelope struct {
 	// Error 保存稳定且经过脱敏的公开错误。
@@ -42,6 +45,7 @@ func relayOpenAIEventStream(
 	openStream openAIStreamOpener,
 	knownParam func(string) bool,
 	streamWriteTimeout time.Duration,
+	observer openAIStreamObserver,
 ) {
 	// 1. 打开上游流；响应头、状态或媒体类型错误仍可返回标准 JSON。
 	stream, err := openStream(r.Context())
@@ -54,44 +58,35 @@ func relayOpenAIEventStream(
 	}
 	defer stream.Close()
 
-	// 2. 在提交下游 200 前预读并校验首个完整事件。
-	event, err := stream.Next()
-	if err != nil {
-		if errors.Is(err, context.Canceled) || r.Context().Err() != nil {
-			return
-		}
-		writeOpenAIRoutingError(w, logger, operation, err, knownParam)
-		return
-	}
-
-	// 3. 只设置固定安全响应头，不复制任何上游响应头或 hop-by-hop 字段。
+	// 2. 只设置固定安全响应头，不复制任何上游响应头或 hop-by-hop 字段。
 	w.Header().Set("Content-Type", "text/event-stream; charset=utf-8")
 	w.Header().Set("X-Accel-Buffering", "no")
 	controller := http.NewResponseController(w)
+	committed := false
 
-	// 4. 首个事件写入并刷新后 HTTP 状态即固定为 200。
-	if err := writeOpenAIStreamEvent(
-		r.Context(),
-		w,
-		controller,
-		event,
-		streamWriteTimeout,
-	); err != nil {
-		logOpenAIStreamTermination(logger, r, operation, err)
-		return
-	}
-	if event.Done {
-		// 5. 只有终止事件完整写入并 Flush 成功后，才允许路由层复位渠道健康状态。
-		stream.AcknowledgeTerminal()
-		return
-	}
-
-	// 6. 后续事件只能继续 SSE 或结束连接，绝不在已提交响应中写入 JSON 错误。
+	// 3. 每个事件先供内部观察；隐藏事件不提交响应，但仍参与累计用量结算。
 	for {
-		event, err = stream.Next()
+		event, err := stream.Next()
 		if err != nil {
+			if !committed && !errors.Is(err, context.Canceled) && r.Context().Err() == nil {
+				writeOpenAIRoutingError(w, logger, operation, err, knownParam)
+				return
+			}
 			logOpenAIStreamTermination(logger, r, operation, err)
 			return
+		}
+		if observer != nil {
+			if err := observer(stream, event); err != nil {
+				if !committed {
+					writeOpenAIRoutingError(w, logger, operation, err, knownParam)
+					return
+				}
+				logOpenAIStreamTermination(logger, r, operation, err)
+				return
+			}
+		}
+		if event.Suppress {
+			continue
 		}
 		if err := writeOpenAIStreamEvent(
 			r.Context(),
@@ -103,8 +98,9 @@ func relayOpenAIEventStream(
 			logOpenAIStreamTermination(logger, r, operation, err)
 			return
 		}
+		committed = true
 		if event.Done {
-			// 7. 终止确认严格位于下游写入成功之后；写入失败由延迟 Close 中性放弃。
+			// 4. 终止确认严格位于下游写入成功之后；写入失败由延迟 Close 中性放弃。
 			stream.AcknowledgeTerminal()
 			return
 		}

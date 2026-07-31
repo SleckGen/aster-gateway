@@ -24,6 +24,7 @@ import (
 	anthropicupstream "aster-gateway/internal/upstream/anthropic"
 	geminiupstream "aster-gateway/internal/upstream/gemini"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 )
 
 // main 加载配置和日志器，建立信号上下文并运行服务。
@@ -290,7 +291,14 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize API token service: %w", err)
 	}
-	// 7. 创建上游凭据加密器和服务商渠道领域服务。
+	// 7. 创建与数据库共享事务仓储的用量预留和结算服务。
+	usageService, err := usage.NewService(store, usage.Options{
+		ReservationTTL: cfg.Usage.ReservationTTL,
+	})
+	if err != nil {
+		return fmt.Errorf("initialize usage accounting service: %w", err)
+	}
+	// 8. 创建上游凭据加密器和服务商渠道领域服务。
 	credentialCipher, err := credential.New(cfg.Security.ProviderCredentialKey, nil)
 	if err != nil {
 		return fmt.Errorf("initialize provider credential security: %w", err)
@@ -299,19 +307,20 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize provider channel service: %w", err)
 	}
-	// 8. 构造三协议客户端及共享的多渠道路由、熔断和故障转移服务。
+	// 9. 构造三协议客户端及共享的多渠道路由、熔断和故障转移服务。
 	modelRouting, err := newModelRoutingDependencies(cfg, providerChannelService)
 	if err != nil {
 		return err
 	}
 
-	// 9. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
+	// 10. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
 	handler := app.NewHandler(app.Dependencies{
 		Info:             app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
 		Logger:           logger,
 		Readiness:        store,
 		Identity:         identityService,
 		APITokens:        apiTokenService,
+		Usage:            usageService,
 		ProviderChannels: providerChannelService,
 		OpenAI:           modelRouting.OpenAI,
 		Router:           modelRouting.Router,
@@ -321,13 +330,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	// serveErr 缓冲监听协程的唯一终止结果，避免关闭流程阻塞协程。
 	serveErr := make(chan error, 1)
-	// 10. 在独立协程中启动阻塞的 HTTP 监听。
+	// 11. 在独立协程中启动阻塞的 HTTP 监听。
 	go func() {
 		logger.Info("http server listening", "address", cfg.HTTP.Addr, "environment", cfg.App.Env, "version", cfg.App.Version)
 		serveErr <- server.ListenAndServe()
 	}()
 
-	// 11. 等待监听失败、服务器关闭或操作系统终止信号。
+	// 12. 等待监听失败、服务器关闭或操作系统终止信号。
 	select {
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -338,7 +347,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("shutdown requested")
 	}
 
-	// 12. 优先优雅关闭；超时后强制断开连接并等待监听协程退出。
+	// 13. 优先优雅关闭；超时后强制断开连接并等待监听协程退出。
 	if err := shutdownHTTPServer(server, serveErr, cfg.HTTP.ShutdownTimeout); err != nil {
 		return err
 	}

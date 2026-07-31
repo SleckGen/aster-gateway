@@ -43,6 +43,17 @@ type Stream struct {
 	closeOnce sync.Once
 	// closeErr 保存首次关闭上游流的结果。
 	closeErr error
+	// info 保存流打开后不再变化的最终路由元数据。
+	info StreamInfo
+}
+
+// Info 返回当前流固定路由元数据的值副本。
+func (s *Stream) Info() StreamInfo {
+	// 空流返回零值，调用方会在结算校验阶段拒绝无效元数据。
+	if s == nil {
+		return StreamInfo{}
+	}
+	return s.info
 }
 
 // Next 返回首个缓冲事件或继续读取当前唯一上游流。
@@ -191,16 +202,22 @@ func (s *Service) CreateChatCompletionStream(
 	if adapter == nil {
 		return nil, newError(ErrInternal, "")
 	}
+	// 2. 网关内部始终请求累计用量；调用方响应形状仍由原始 include_usage 决定。
+	meteredRequest, err := request.withUsageAccounting()
+	if err != nil {
+		return nil, err
+	}
 
-	// 2. 通用打开器负责跨候选预算、首事件预读和熔断许可转交。
+	// 3. 通用打开器负责跨候选预算、首事件预读和熔断许可转交。
 	return s.openRoutedStream(
 		ctx,
 		request.Provider(),
+		request.Model(),
 		func(
 			streamContext context.Context,
 			channel provider.ResolvedChannel,
 		) (UpstreamStream, error) {
-			return adapter.OpenStream(streamContext, channel, request)
+			return adapter.OpenStream(streamContext, channel, meteredRequest)
 		},
 	)
 }
@@ -225,6 +242,7 @@ func (s *Service) CreateResponseStream(
 	return s.openRoutedStream(
 		ctx,
 		provider.KindOpenAI,
+		request.Model(),
 		func(
 			streamContext context.Context,
 			channel provider.ResolvedChannel,
@@ -244,6 +262,7 @@ type streamOpenCall func(
 func (s *Service) openRoutedStream(
 	parent context.Context,
 	kind provider.Kind,
+	model string,
 	open streamOpenCall,
 ) (*Stream, error) {
 	// 1. 使用不带 Deadline 的可取消子上下文，避免打开预算永久截断返回后的长流。
@@ -400,6 +419,11 @@ func (s *Service) openRoutedStream(
 			permit:   permit,
 			first:    firstEvent,
 			hasFirst: true,
+			info: StreamInfo{
+				Provider:  kind,
+				ChannelID: channel.Channel.ID,
+				Model:     strings.TrimSpace(model),
+			},
 		}, nil
 	}
 

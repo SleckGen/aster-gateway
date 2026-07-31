@@ -8,6 +8,7 @@ import (
 	"aster-gateway/internal/modelapi"
 	"aster-gateway/internal/provider"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 )
 
 // ChatRequest 保存完成服务商命名空间解析后的聊天请求。
@@ -23,6 +24,10 @@ type ChatRequest struct {
 	openAIRequest openaiupstream.ChatCompletionRequest
 	// normalizedRequest 保存 Anthropic 与 Gemini 共用的严格请求模型。
 	normalizedRequest modelapi.ChatRequest
+	// maxOutputTokens 是调用方在两个兼容字段之一声明的最大输出数。
+	maxOutputTokens *int64
+	// includeUsage 表示调用方是否要求接收独立流式用量事件。
+	includeUsage bool
 }
 
 // Provider 返回请求已经确定的服务商协议。
@@ -46,6 +51,42 @@ func (r ChatRequest) Streaming() bool {
 	return r.normalizedRequest.Stream
 }
 
+// MaxOutputTokens 返回请求声明的可选最大输出令牌数副本。
+func (r ChatRequest) MaxOutputTokens() *int64 {
+	// 返回副本，防止调用方修改解析后请求的内部状态。
+	if r.maxOutputTokens == nil {
+		return nil
+	}
+	value := *r.maxOutputTokens
+	return &value
+}
+
+// IncludeUsage 返回调用方是否明确要求接收流式累计用量事件。
+func (r ChatRequest) IncludeUsage() bool {
+	// 非流式请求的该值始终为 false，不参与响应形状。
+	return r.includeUsage
+}
+
+// withUsageAccounting 返回强制上游生成流式用量的内部请求副本。
+func (r ChatRequest) withUsageAccounting() (ChatRequest, error) {
+	// 1. 非流式请求直接返回原语义副本。
+	if !r.Streaming() {
+		return r, nil
+	}
+	// 2. OpenAI 原始请求通过受控重建只开启 include_usage。
+	if r.providerKind == provider.KindOpenAI {
+		forced, err := r.openAIRequest.WithStreamUsage()
+		if err != nil {
+			return ChatRequest{}, newError(ErrInvalidRequest, "stream_options")
+		}
+		r.openAIRequest = forced
+		return r, nil
+	}
+	// 3. 转换型服务商的用量开关只影响网关输出，不进入原生请求正文。
+	r.normalizedRequest.IncludeUsage = true
+	return r, nil
+}
+
 // ParseChatRequest 完成 OpenAI 最低校验、模型命名空间解析和必要的严格规范化。
 func ParseChatRequest(body []byte) (ChatRequest, error) {
 	// 1. 所有服务商先通过 OpenAI 兼容入口的最低请求契约，确保模型、消息和流字段可靠。
@@ -58,10 +99,34 @@ func ParseChatRequest(body []byte) (ChatRequest, error) {
 	var envelope struct {
 		// Model 是调用方提供的原始模型标识。
 		Model string `json:"model"`
+		// MaxCompletionTokens 是当前兼容接口优先使用的输出上限。
+		MaxCompletionTokens *int64 `json:"max_completion_tokens"`
+		// MaxTokens 是兼容旧客户端的输出上限。
+		MaxTokens *int64 `json:"max_tokens"`
+		// StreamOptions 保存调用方是否要求用量块。
+		StreamOptions *struct {
+			// IncludeUsage 是可选流式用量开关。
+			IncludeUsage bool `json:"include_usage"`
+		} `json:"stream_options"`
 	}
 	if err := json.Unmarshal(body, &envelope); err != nil {
 		return ChatRequest{}, newError(ErrInvalidRequest, "model")
 	}
+	if envelope.MaxCompletionTokens != nil && envelope.MaxTokens != nil {
+		return ChatRequest{}, newError(ErrInvalidRequest, "max_completion_tokens")
+	}
+	maxOutputTokens := envelope.MaxCompletionTokens
+	if maxOutputTokens == nil {
+		maxOutputTokens = envelope.MaxTokens
+	}
+	if maxOutputTokens != nil && *maxOutputTokens < 1 {
+		param := "max_completion_tokens"
+		if envelope.MaxCompletionTokens == nil {
+			param = "max_tokens"
+		}
+		return ChatRequest{}, newError(ErrInvalidRequest, param)
+	}
+	includeUsage := envelope.StreamOptions != nil && envelope.StreamOptions.IncludeUsage
 	providerKind, upstreamModel, err := ParseModelNamespace(envelope.Model)
 	if err != nil {
 		return ChatRequest{}, err
@@ -70,9 +135,11 @@ func ParseChatRequest(body []byte) (ChatRequest, error) {
 	// 3. OpenAI 继续持有最低校验后的原始请求，未知兼容字段和数字文本不会被重建。
 	if providerKind == provider.KindOpenAI {
 		return ChatRequest{
-			providerKind:  providerKind,
-			model:         upstreamModel,
-			openAIRequest: openAIRequest,
+			providerKind:    providerKind,
+			model:           upstreamModel,
+			openAIRequest:   openAIRequest,
+			maxOutputTokens: maxOutputTokens,
+			includeUsage:    includeUsage,
 		}, nil
 	}
 
@@ -86,6 +153,8 @@ func ParseChatRequest(body []byte) (ChatRequest, error) {
 		providerKind:      providerKind,
 		model:             upstreamModel,
 		normalizedRequest: normalizedRequest,
+		maxOutputTokens:   maxOutputTokens,
+		includeUsage:      includeUsage,
 	}, nil
 }
 
@@ -146,4 +215,34 @@ type StreamEvent struct {
 	Bytes []byte
 	// Done 表示当前事件是协议定义的唯一合法终止事件。
 	Done bool
+	// Usage 是当前事件携带的可选累计令牌用量。
+	Usage *usage.Metrics
+	// Suppress 表示事件仅供内部结算，不应发送给未请求用量的调用方。
+	Suppress bool
+	// Model 是终止事件可选携带的实际上游模型名。
+	Model string
+}
+
+// Result 保存一次非流式最终有效尝试的响应、路由和累计用量。
+type Result struct {
+	// Body 是已经完成上游协议和用量校验的原始 JSON。
+	Body []byte
+	// Provider 是最终成功渠道采用的服务商协议。
+	Provider provider.Kind
+	// ChannelID 是最终成功渠道的公开 ID。
+	ChannelID string
+	// Model 是发送给最终渠道的实际上游模型名。
+	Model string
+	// Usage 是最终成功尝试报告的累计令牌用量。
+	Usage usage.Metrics
+}
+
+// StreamInfo 保存选中流的固定路由元数据。
+type StreamInfo struct {
+	// Provider 是当前唯一上游流采用的服务商协议。
+	Provider provider.Kind
+	// ChannelID 是当前唯一上游流使用的渠道 ID。
+	ChannelID string
+	// Model 是请求阶段已经确定的实际上游模型名。
+	Model string
 }

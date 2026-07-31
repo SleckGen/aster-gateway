@@ -5,6 +5,7 @@ import (
 	"database/sql"
 	"fmt"
 
+	"aster-gateway/internal/apitoken"
 	"aster-gateway/internal/provider"
 )
 
@@ -87,6 +88,11 @@ var migrations = []migration{
 		version: 6,
 		name:    "add_provider_channel_routing",
 		apply:   migrateProviderChannelRouting,
+	},
+	{
+		version: 7,
+		name:    "add_usage_accounting",
+		apply:   migrateUsageAccounting,
 	},
 }
 
@@ -226,6 +232,108 @@ func migrateProviderChannelRouting(ctx context.Context, tx *sql.Tx) error {
 		WHERE status = 'active'
 	`); err != nil {
 		return fmt.Errorf("create active provider channel routing index: %w", err)
+	}
+	return nil
+}
+
+// migrateUsageAccounting 为 API 令牌补充额度计数器并创建用量状态机表。
+func migrateUsageAccounting(ctx context.Context, tx *sql.Tx) error {
+	// 1. 可选总额度使用 NULL 表示无限，并限制在 JSON 安全整数范围内。
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		ALTER TABLE api_tokens
+		ADD COLUMN output_token_limit INTEGER NULL
+		CHECK (
+			output_token_limit IS NULL OR
+			(typeof(output_token_limit) = 'integer' AND output_token_limit BETWEEN 1 AND %d)
+		)
+	`, apitoken.MaxOutputTokenLimit)); err != nil {
+		return fmt.Errorf("add API token output limit: %w", err)
+	}
+	// 2. 已结算与执行中预留计数器均从零开始，并保持非负安全整数约束。
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		ALTER TABLE api_tokens
+		ADD COLUMN output_tokens_used INTEGER NOT NULL DEFAULT 0
+		CHECK (typeof(output_tokens_used) = 'integer' AND output_tokens_used BETWEEN 0 AND %d)
+	`, apitoken.MaxOutputTokenLimit)); err != nil {
+		return fmt.Errorf("add API token used output counter: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		ALTER TABLE api_tokens
+		ADD COLUMN output_tokens_reserved INTEGER NOT NULL DEFAULT 0
+		CHECK (
+			typeof(output_tokens_reserved) = 'integer' AND
+			output_tokens_reserved BETWEEN 0 AND %d AND
+			(output_token_limit IS NULL OR output_tokens_used <= output_token_limit - output_tokens_reserved)
+		)
+	`, apitoken.MaxOutputTokenLimit)); err != nil {
+		return fmt.Errorf("add API token reserved output counter: %w", err)
+	}
+
+	// 3. 用量表冻结请求预留、成功结算和失败释放三种互斥状态。
+	if _, err := tx.ExecContext(ctx, fmt.Sprintf(`
+		CREATE TABLE usage_records (
+			id TEXT PRIMARY KEY,
+			api_token_id TEXT NOT NULL,
+			user_id TEXT NOT NULL,
+			operation TEXT NOT NULL CHECK (operation IN ('chat_completions', 'responses')),
+			max_output_tokens INTEGER NULL CHECK (
+				max_output_tokens IS NULL OR
+				(typeof(max_output_tokens) = 'integer' AND max_output_tokens BETWEEN 1 AND %d)
+			),
+			reserved_output_tokens INTEGER NOT NULL CHECK (
+				typeof(reserved_output_tokens) = 'integer' AND
+				reserved_output_tokens BETWEEN 0 AND %d AND
+				reserved_output_tokens = COALESCE(max_output_tokens, 0)
+			),
+			status TEXT NOT NULL CHECK (status IN ('reserved', 'settled', 'released')),
+			provider TEXT NULL CHECK (provider IS NULL OR provider IN ('openai', 'anthropic', 'gemini')),
+			channel_id TEXT NULL,
+			model TEXT NULL,
+			input_tokens INTEGER NULL CHECK (input_tokens IS NULL OR input_tokens BETWEEN 0 AND %d),
+			output_tokens INTEGER NULL CHECK (output_tokens IS NULL OR output_tokens BETWEEN 0 AND %d),
+			total_tokens INTEGER NULL CHECK (total_tokens IS NULL OR total_tokens BETWEEN 0 AND %d),
+			created_at TIMESTAMP NOT NULL,
+			expires_at TIMESTAMP NOT NULL CHECK (expires_at > created_at),
+			settled_at TIMESTAMP NULL,
+			released_at TIMESTAMP NULL,
+			CHECK (
+				(status = 'reserved' AND provider IS NULL AND channel_id IS NULL AND model IS NULL AND
+				 input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL AND
+				 settled_at IS NULL AND released_at IS NULL) OR
+				(status = 'settled' AND provider IS NOT NULL AND channel_id IS NOT NULL AND channel_id <> '' AND
+				 model IS NOT NULL AND model <> '' AND input_tokens IS NOT NULL AND output_tokens IS NOT NULL AND
+				 total_tokens IS NOT NULL AND total_tokens = input_tokens + output_tokens AND
+				 settled_at IS NOT NULL AND released_at IS NULL) OR
+				(status = 'released' AND provider IS NULL AND channel_id IS NULL AND model IS NULL AND
+				 input_tokens IS NULL AND output_tokens IS NULL AND total_tokens IS NULL AND
+				 settled_at IS NULL AND released_at IS NOT NULL)
+			),
+			FOREIGN KEY (api_token_id) REFERENCES api_tokens(id) ON DELETE RESTRICT,
+			FOREIGN KEY (user_id) REFERENCES users(id) ON DELETE RESTRICT
+		)
+	`,
+		apitoken.MaxOutputTokenLimit,
+		apitoken.MaxOutputTokenLimit,
+		apitoken.MaxOutputTokenLimit,
+		apitoken.MaxOutputTokenLimit,
+		apitoken.MaxOutputTokenLimit,
+	)); err != nil {
+		return fmt.Errorf("create usage records table: %w", err)
+	}
+	// 4. 两个索引分别服务过期预留清理和后台已结算用量查询。
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX usage_records_pending_idx
+		ON usage_records(api_token_id, expires_at, id)
+		WHERE status = 'reserved'
+	`); err != nil {
+		return fmt.Errorf("create pending usage index: %w", err)
+	}
+	if _, err := tx.ExecContext(ctx, `
+		CREATE INDEX usage_records_settled_idx
+		ON usage_records(settled_at DESC, id DESC)
+		WHERE status = 'settled'
+	`); err != nil {
+		return fmt.Errorf("create settled usage index: %w", err)
 	}
 	return nil
 }

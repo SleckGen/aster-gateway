@@ -15,6 +15,7 @@ import (
 	"aster-gateway/internal/provider"
 	"aster-gateway/internal/routing"
 	openaiupstream "aster-gateway/internal/upstream/openai"
+	"aster-gateway/internal/usage"
 )
 
 // Info 保存运行状态端点可以公开的应用构建信息。
@@ -43,6 +44,8 @@ type Dependencies struct {
 	Identity *identity.Service
 	// APITokens 提供下游 API 令牌管理能力。
 	APITokens *apitoken.Service
+	// Usage 提供公共模型调用的额度预留、结算和查询能力。
+	Usage *usage.Service
 	// ProviderChannels 提供上游服务商渠道管理能力。
 	ProviderChannels *provider.Service
 	// OpenAI 仅提供管理接口使用的 OpenAI 官方模型发现能力。
@@ -104,12 +107,14 @@ func NewHandler(dependencies Dependencies) http.Handler {
 	// 3. 注册身份、API 令牌和服务商渠道管理路由。
 	registerIdentityRoutes(mux, logger, dependencies.Identity)
 	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
+	registerUsageRoutes(mux, logger, dependencies.Identity, dependencies.Usage)
 	registerProviderChannelRoutes(mux, logger, dependencies.Identity, dependencies.ProviderChannels, dependencies.OpenAI)
 	// 4. 注册使用下游 API Token 的公共模型调用接口。
 	registerChatCompletionRoutes(
 		mux,
 		logger,
 		dependencies.APITokens,
+		dependencies.Usage,
 		dependencies.Router,
 		dependencies.WriteTimeout,
 	)
@@ -117,6 +122,7 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		mux,
 		logger,
 		dependencies.APITokens,
+		dependencies.Usage,
 		dependencies.Router,
 		dependencies.WriteTimeout,
 	)

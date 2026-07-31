@@ -18,6 +18,8 @@ const (
 	StatusActive Status = "active"
 	// StatusRevoked 表示令牌已经永久撤销。
 	StatusRevoked Status = "revoked"
+	// MaxOutputTokenLimit 是单个 API 令牌可配置的最大累计输出额度。
+	MaxOutputTokenLimit int64 = 9_000_000_000_000_000
 )
 
 // Token 是 API 令牌的持久化实体；完整令牌和摘要不会进入公开 JSON。
@@ -42,6 +44,14 @@ type Token struct {
 	CreatedAt time.Time `json:"created_at"`
 	// RevokedAt 是首次撤销时间；未撤销时为空。
 	RevokedAt *time.Time `json:"revoked_at,omitempty"`
+	// OutputTokenLimit 是令牌全生命周期的输出令牌额度；nil 表示不限制。
+	OutputTokenLimit *int64 `json:"output_token_limit"`
+	// OutputTokensUsed 是已经成功结算的累计输出令牌数。
+	OutputTokensUsed int64 `json:"output_tokens_used"`
+	// OutputTokensReserved 是正在执行请求预留的累计输出令牌数。
+	OutputTokensReserved int64 `json:"output_tokens_reserved"`
+	// OutputTokensRemaining 是扣除已用量与预留量后的可用额度；无限额度时为 nil。
+	OutputTokensRemaining *int64 `json:"output_tokens_remaining"`
 	// OwnerStatus 是关联用户当前状态，仅供验证流程使用。
 	OwnerStatus identity.Status `json:"-"`
 }
@@ -62,6 +72,8 @@ var (
 	ErrOwnerUnavailable = errors.New("token owner is unavailable")
 	// ErrTokenNotFound 表示管理操作指定的令牌不存在。
 	ErrTokenNotFound = errors.New("API token not found")
+	// ErrQuotaConflict 表示新额度低于已用量与有效预留量之和。
+	ErrQuotaConflict = errors.New("API token quota conflicts with current usage")
 )
 
 // ValidationError 表示令牌创建输入不符合领域约束。
@@ -88,4 +100,6 @@ type Store interface {
 	RevokeAPIToken(context.Context, string, time.Time) error
 	// MarkAPITokenUsed 记录成功使用时间并再次确认令牌和用户状态。
 	MarkAPITokenUsed(context.Context, string, time.Time) error
+	// UpdateAPITokenQuota 清理过期预留后原子更新令牌输出额度。
+	UpdateAPITokenQuota(context.Context, string, *int64, time.Time) (Token, error)
 }

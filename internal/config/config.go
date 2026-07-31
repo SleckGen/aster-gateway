@@ -44,6 +44,8 @@ type Config struct {
 	Upstream Upstream
 	// Routing 保存多渠道选择、故障转移和熔断配置。
 	Routing Routing
+	// Usage 保存输出额度预留的崩溃恢复租约配置。
+	Usage Usage
 }
 
 // App 描述应用名称、版本和环境。
@@ -134,6 +136,12 @@ type Routing struct {
 	OpenDuration time.Duration
 	// RateLimitDuration 是渠道受到上游限流后的独立冷却时长。
 	RateLimitDuration time.Duration
+}
+
+// Usage 描述用量预留在进程异常退出后的自动回收边界。
+type Usage struct {
+	// ReservationTTL 是未结算预留保持有效的最长时间。
+	ReservationTTL time.Duration
 }
 
 // FromEnv 从当前进程环境变量加载并校验配置。
@@ -249,6 +257,9 @@ func Load(lookup LookupFunc) (Config, error) {
 				10*time.Second,
 			),
 		},
+		Usage: Usage{
+			ReservationTTL: durationValue("USAGE_RESERVATION_TTL", 15*time.Minute),
+		},
 	}
 
 	// 3. 校验应用身份和运行环境枚举。
@@ -328,7 +339,18 @@ func Load(lookup LookupFunc) (Config, error) {
 			"ROUTING_RATE_LIMIT_DURATION must be between 1s and 10m",
 		)
 	}
-	// 6. 校验认证密钥、令牌有效期和密码哈希强度。
+	// 6. 用量租约必须覆盖非流式总预算与最长流生命周期，避免合法请求被提前回收。
+	if cfg.Usage.ReservationTTL < time.Minute || cfg.Usage.ReservationTTL > time.Hour {
+		issues = append(issues, "USAGE_RESERVATION_TTL must be between 1m and 1h")
+	}
+	minimumUsageTTL := cfg.Routing.TotalTimeout + cfg.Upstream.StreamMaxDuration
+	if cfg.Usage.ReservationTTL < minimumUsageTTL {
+		issues = append(
+			issues,
+			"USAGE_RESERVATION_TTL must cover ROUTING_TOTAL_TIMEOUT plus PROVIDER_STREAM_MAX_DURATION",
+		)
+	}
+	// 7. 校验认证密钥、令牌有效期和密码哈希强度。
 	if cfg.Auth.Issuer == "" {
 		issues = append(issues, "AUTH_ISSUER must not be empty")
 	}
@@ -349,7 +371,7 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	hasBootstrapEmail := cfg.Auth.BootstrapAdminEmail != ""
 	hasBootstrapPassword := cfg.Auth.BootstrapAdminPassword != ""
-	// 7. 管理员引导邮箱和密码必须成对出现，并分别满足格式要求。
+	// 8. 管理员引导邮箱和密码必须成对出现，并分别满足格式要求。
 	if hasBootstrapEmail != hasBootstrapPassword {
 		issues = append(issues, "AUTH_BOOTSTRAP_ADMIN_EMAIL and AUTH_BOOTSTRAP_ADMIN_PASSWORD must be configured together")
 	}
@@ -368,10 +390,10 @@ func Load(lookup LookupFunc) (Config, error) {
 		}
 	}
 	if len(issues) > 0 {
-		// 8. 任何问题都会阻止启动，并通过单个错误一次性返回。
+		// 9. 任何问题都会阻止启动，并通过单个错误一次性返回。
 		return Config{}, &ValidationError{Issues: issues}
 	}
-	// 9. 只有完全合法的配置才会交给应用启动流程。
+	// 10. 只有完全合法的配置才会交给应用启动流程。
 	return cfg, nil
 }
 
