@@ -5,18 +5,26 @@ import { Icon } from './Icon'
 
 type AdminShellProps = {
   user: User
+  activeView: AdminView
+  title: string
+  overline: string
+  description: string
   refreshedAt: Date | null
   refreshing: boolean
+  refreshLabel: string
   onRefresh: () => void
+  onNavigate: (view: AdminView) => void
   onLogout: () => void
   children: ReactNode
 }
 
+export type AdminView = 'overview' | 'channels'
+
 const navigation = [
-  { label: '运行概览', icon: 'overview' as const, active: true },
-  { label: '渠道管理', icon: 'channels' as const, active: false },
-  { label: '访问控制', icon: 'users' as const, active: false },
-  { label: '审计与用量', icon: 'activity' as const, active: false },
+  { label: '运行概览', icon: 'overview' as const, view: 'overview' as const },
+  { label: '渠道管理', icon: 'channels' as const, view: 'channels' as const },
+  { label: '访问控制', icon: 'users' as const, view: null },
+  { label: '审计与用量', icon: 'activity' as const, view: null },
 ]
 
 function initials(email: string): string {
@@ -35,9 +43,15 @@ function refreshTime(date: Date | null): string {
 
 export function AdminShell({
   user,
+  activeView,
+  title,
+  overline,
+  description,
   refreshedAt,
   refreshing,
+  refreshLabel,
   onRefresh,
+  onNavigate,
   onLogout,
   children,
 }: AdminShellProps) {
@@ -47,20 +61,25 @@ export function AdminShell({
         <Brand compact />
         <nav className="sidebar__nav" aria-label="管理后台导航">
           <p className="sidebar__label">CONTROL PLANE</p>
-          {navigation.map((item) => (
-            <button
-              aria-current={item.active ? 'page' : undefined}
-              aria-disabled={!item.active}
-              className={`nav-item${item.active ? ' nav-item--active' : ''}`}
-              disabled={!item.active}
-              key={item.label}
-              type="button"
-            >
-              <Icon name={item.icon} />
-              <span>{item.label}</span>
-              {!item.active && <small>即将开放</small>}
-            </button>
-          ))}
+          {navigation.map((item) => {
+            const active = item.view === activeView
+            const available = item.view !== null
+            return (
+              <button
+                aria-current={active ? 'page' : undefined}
+                aria-disabled={!available}
+                className={`nav-item${active ? ' nav-item--active' : ''}`}
+                disabled={!available}
+                key={item.label}
+                onClick={() => item.view && onNavigate(item.view)}
+                type="button"
+              >
+                <Icon name={item.icon} />
+                <span>{item.label}</span>
+                {!available && <small>即将开放</small>}
+              </button>
+            )
+          })}
         </nav>
         <div className="sidebar__footer">
           <span className="status-dot status-dot--online" />
@@ -73,14 +92,15 @@ export function AdminShell({
 
       <div className="admin-main">
         <header className="topbar">
-          <div>
-            <p className="topbar__overline">ASTER GATEWAY / OVERVIEW</p>
-            <h1>运行概览</h1>
+          <div className="topbar__title">
+            <p className="topbar__overline">{overline}</p>
+            <h1>{title}</h1>
+            <p className="topbar__description">{description}</p>
           </div>
           <div className="topbar__actions">
             <div className="refresh-meta" role="status" aria-live="polite">
               <span>{refreshing ? '正在同步数据…' : refreshTime(refreshedAt)}</span>
-              <button className="icon-button" onClick={onRefresh} disabled={refreshing} type="button" aria-label="刷新概览数据">
+              <button className="icon-button" onClick={onRefresh} disabled={refreshing} type="button" aria-label={refreshLabel}>
                 <Icon name="refresh" />
               </button>
             </div>

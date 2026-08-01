@@ -1,11 +1,13 @@
 import type {
   ApiToken,
   AuditEvent,
+  CreateProviderChannelInput,
   DashboardSnapshot,
   EntityResponse,
   Health,
   LoginResponse,
   ProviderChannel,
+  ProviderModelsResponse,
   Readiness,
   UsageRecord,
   User,
@@ -66,7 +68,7 @@ async function responseError(response: Response): Promise<ApiError> {
   return new ApiError(message, response.status, code, retryAfterSeconds(response))
 }
 
-export async function requestJSON<T>(path: string, options: RequestOptions = {}): Promise<T> {
+async function request(path: string, options: RequestOptions = {}): Promise<Response> {
   const headers = new Headers(options.headers)
   headers.set('Accept', 'application/json')
   if (options.body !== undefined && options.body !== null && !headers.has('Content-Type')) {
@@ -94,6 +96,11 @@ export async function requestJSON<T>(path: string, options: RequestOptions = {})
   if (!response.ok) {
     throw await responseError(response)
   }
+  return response
+}
+
+export async function requestJSON<T>(path: string, options: RequestOptions = {}): Promise<T> {
+  const response = await request(path, options)
   const contentType = response.headers.get('Content-Type') ?? ''
   if (!contentType.toLowerCase().includes('application/json')) {
     throw new ApiError('服务返回了无法识别的响应格式', response.status, 'invalid_response')
@@ -103,6 +110,10 @@ export async function requestJSON<T>(path: string, options: RequestOptions = {})
   } catch {
     throw new ApiError('服务返回了无效的 JSON 数据', response.status, 'invalid_response')
   }
+}
+
+async function requestVoid(path: string, options: RequestOptions = {}): Promise<void> {
+  await request(path, options)
 }
 
 export function login(email: string, password: string, signal?: AbortSignal): Promise<LoginResponse> {
@@ -115,6 +126,70 @@ export function login(email: string, password: string, signal?: AbortSignal): Pr
 
 export function currentUser(token: string, signal?: AbortSignal): Promise<User> {
   return requestJSON<{ user: User }>('/api/v1/auth/me', { token, signal }).then((response) => response.user)
+}
+
+export function listProviderChannels(token: string, signal?: AbortSignal): Promise<ProviderChannel[]> {
+  return requestJSON<EntityResponse<ProviderChannel>>('/api/v1/admin/channels', { token, signal })
+    .then((response) => response.data)
+}
+
+export function createProviderChannel(
+  token: string,
+  input: CreateProviderChannelInput,
+): Promise<ProviderChannel> {
+  return requestJSON<ProviderChannel>('/api/v1/admin/channels', {
+    method: 'POST',
+    body: JSON.stringify(input),
+    token,
+  })
+}
+
+export function setProviderChannelStatus(
+  token: string,
+  channelID: string,
+  status: ProviderChannel['status'],
+): Promise<ProviderChannel> {
+  return requestJSON<ProviderChannel>(`/api/v1/admin/channels/${encodeURIComponent(channelID)}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+    token,
+  })
+}
+
+export function updateProviderChannelRouting(
+  token: string,
+  channelID: string,
+  priority: number,
+  weight: number,
+): Promise<ProviderChannel> {
+  return requestJSON<ProviderChannel>(`/api/v1/admin/channels/${encodeURIComponent(channelID)}/routing`, {
+    method: 'PUT',
+    body: JSON.stringify({ priority, weight }),
+    token,
+  })
+}
+
+export function rotateProviderChannelCredential(
+  token: string,
+  channelID: string,
+  credential: string,
+): Promise<void> {
+  return requestVoid(`/api/v1/admin/channels/${encodeURIComponent(channelID)}/credential`, {
+    method: 'PUT',
+    body: JSON.stringify({ credential }),
+    token,
+  })
+}
+
+export function discoverProviderModels(
+  token: string,
+  channelID: string,
+  signal?: AbortSignal,
+): Promise<ProviderModelsResponse> {
+  return requestJSON<ProviderModelsResponse>(
+    `/api/v1/admin/channels/${encodeURIComponent(channelID)}/models`,
+    { token, signal },
+  )
 }
 
 async function readiness(signal: AbortSignal): Promise<boolean> {

@@ -1,8 +1,11 @@
+import { useState } from 'react'
 import { useAuth } from './auth/useAuth'
-import { AdminShell } from './components/AdminShell'
+import { AdminShell, type AdminView } from './components/AdminShell'
 import { Brand } from './components/Brand'
+import { ChannelsPage } from './components/ChannelsPage'
 import { DashboardPage } from './components/DashboardPage'
 import { LoginPage } from './components/LoginPage'
+import { useChannels } from './channels/useChannels'
 import { useDashboard } from './dashboard/useDashboard'
 
 function SessionCheck() {
@@ -21,13 +24,23 @@ type AuthenticatedConsoleProps = {
   onLogout: () => void
 }
 
-function AuthenticatedConsole({ token, user, onLogout }: AuthenticatedConsoleProps) {
+type ConsoleViewProps = AuthenticatedConsoleProps & {
+  onNavigate: (view: AdminView) => void
+}
+
+function OverviewConsole({ token, user, onLogout, onNavigate }: ConsoleViewProps) {
   const dashboard = useDashboard(token, onLogout)
   return (
     <AdminShell
+      activeView="overview"
+      description="统一查看服务状态、核心资源和最近安全事件。"
+      onNavigate={onNavigate}
       user={user}
+      title="运行概览"
+      overline="ASTER GATEWAY / OVERVIEW"
       refreshedAt={dashboard.snapshot?.fetchedAt ?? null}
       refreshing={dashboard.refreshing}
+      refreshLabel="刷新概览数据"
       onRefresh={dashboard.refresh}
       onLogout={onLogout}
     >
@@ -39,6 +52,35 @@ function AuthenticatedConsole({ token, user, onLogout }: AuthenticatedConsolePro
       />
     </AdminShell>
   )
+}
+
+function ChannelsConsole({ token, user, onLogout, onNavigate }: ConsoleViewProps) {
+  const channels = useChannels(token, onLogout)
+  return (
+    <AdminShell
+      activeView="channels"
+      description="统一维护上游连接、路由策略和加密凭据。"
+      onNavigate={onNavigate}
+      user={user}
+      title="渠道管理"
+      overline="ASTER GATEWAY / PROVIDERS"
+      refreshedAt={channels.fetchedAt}
+      refreshing={channels.refreshing}
+      refreshLabel="刷新渠道列表"
+      onRefresh={channels.refresh}
+      onLogout={onLogout}
+    >
+      <ChannelsPage controller={channels} />
+    </AdminShell>
+  )
+}
+
+function AuthenticatedConsole(props: AuthenticatedConsoleProps) {
+  const [view, setView] = useState<AdminView>('overview')
+  if (view === 'channels') {
+    return <ChannelsConsole {...props} onNavigate={setView} />
+  }
+  return <OverviewConsole {...props} onNavigate={setView} />
 }
 
 export function App() {

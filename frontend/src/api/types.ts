@@ -61,6 +61,28 @@ export type ProviderChannel = {
   updated_at: string
 }
 
+export type CreateProviderChannelInput = {
+  name: string
+  provider: ProviderKind
+  base_url: string
+  credential: string
+  status: ProviderChannel['status']
+  priority: number
+  weight: number
+}
+
+export type ProviderModel = {
+  id: string
+  object: string
+  created: number
+  owned_by: string
+}
+
+export type ProviderModelsResponse = {
+  channel_id: string
+  data: ProviderModel[]
+}
+
 export type UsageRecord = {
   id: string
   api_token_id: string
