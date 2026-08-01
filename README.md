@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 前端工程，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；模型调用同时具备输出额度预留、累计用量结算、失败释放、入口速率与并发保护，以及可查询的持久化安全审计轨迹。
+目前已完成 Go 服务和 React/TypeScript 管理后台，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；模型调用同时具备输出额度预留、累计用量结算、失败释放、入口速率与并发保护，以及可查询的持久化安全审计轨迹。管理后台支持管理员登录、标签页级会话恢复和只读运行概览。
 
 ## 项目结构
 
@@ -287,6 +287,10 @@ npm run dev
 
 开发环境中，Vite 会将 `/healthz` 和 `/readyz` 请求代理到本地 Go 服务。
 
+前端还会代理 `/api` 管理接口。先启动后端并配置首位管理员，再访问 `http://127.0.0.1:5173`。登录成功后，管理后台会并发读取健康状态、用户、API 令牌、渠道、最近 20 条已结算用量和最近 12 条审计事件。
+
+后台 JWT 只保存在应用内存和当前标签页的 `sessionStorage` 中，不使用长期 `localStorage`。页面刷新时会通过 `/api/v1/auth/me` 重新验证用户状态和管理员角色；退出、令牌失效、用户禁用或角色不符时会清除会话。前端角色判断不替代后端 RBAC。
+
 ## 质量检查
 
 ```bash
@@ -336,7 +340,7 @@ make check
 - 请求、非流式响应与 SSE 单事件大小限制，以及 OpenAI 形状错误响应。
 - SSE 完整事件校验与逐事件刷新；Chat Completions 支持 `[DONE]` 及最终用量块，Responses 支持语义化终止事件。
 - 客户端断开取消、流空闲超时、最大时长和逐事件写截止时间。
-- React/TypeScript 运维界面基础。
+- React/TypeScript 管理后台登录、标签页级会话恢复、响应式应用外壳和只读运行仪表盘。
 - Go 单元测试和静态检查。
 - 前端类型检查与生产构建。
 - GitHub Actions 持续集成。
