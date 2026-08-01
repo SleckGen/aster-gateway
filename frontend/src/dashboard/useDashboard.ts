@@ -13,6 +13,22 @@ export type DashboardController = DashboardState & {
   refresh: () => void
 }
 
+function dashboardErrorMessage(error: unknown): string {
+  if (!(error instanceof ApiError)) {
+    return '概览数据暂时无法加载，请稍后重试'
+  }
+  if (error.status === 403 || error.code === 'forbidden') {
+    return '当前账号没有查看运行概览的权限'
+  }
+  if (error.status === 429) {
+    return '概览刷新过于频繁，请稍后重试'
+  }
+  if (error.status === 0 || error.code === 'network_error') {
+    return '无法连接到 Aster Gateway，请检查服务状态'
+  }
+  return '概览数据暂时无法加载，请稍后重试'
+}
+
 export function useDashboard(token: string, onUnauthorized: () => void): DashboardController {
   const [state, setState] = useState<DashboardState>({
     snapshot: null,
@@ -53,12 +69,11 @@ export function useDashboard(token: string, onUnauthorized: () => void): Dashboa
           unauthorizedRef.current()
           return
         }
-        const message = error instanceof ApiError ? error.message : '概览数据加载失败'
         setState((current) => ({
           ...current,
           loading: false,
           refreshing: false,
-          error: message,
+          error: dashboardErrorMessage(error),
         }))
       })
     return () => controller.abort()

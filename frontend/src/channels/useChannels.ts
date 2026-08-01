@@ -31,7 +31,7 @@ export type ChannelsController = ChannelsState & {
   setStatus: (channel: ProviderChannel, status: ProviderChannel['status']) => Promise<ProviderChannel>
   updateRouting: (channel: ProviderChannel, priority: number, weight: number) => Promise<ProviderChannel>
   rotateCredential: (channel: ProviderChannel, credential: string) => Promise<void>
-  discoverModels: (channel: ProviderChannel) => Promise<ProviderModel[]>
+  discoverModels: (channel: ProviderChannel, signal?: AbortSignal) => Promise<ProviderModel[]>
 }
 
 export function channelErrorMessage(error: unknown): string {
@@ -71,6 +71,7 @@ export function useChannels(token: string, onUnauthorized: () => void): Channels
   })
   const [refreshVersion, setRefreshVersion] = useState(0)
   const unauthorizedRef = useRef(onUnauthorized)
+  const mutationVersionRef = useRef(0)
   unauthorizedRef.current = onUnauthorized
 
   const handleError = useCallback((error: unknown): never => {
@@ -81,6 +82,7 @@ export function useChannels(token: string, onUnauthorized: () => void): Channels
   }, [])
 
   const replaceChannel = useCallback((channel: ProviderChannel) => {
+    mutationVersionRef.current += 1
     setState((current) => ({
       ...current,
       channels: current.channels.map((item) => item.id === channel.id ? channel : item),
@@ -116,6 +118,7 @@ export function useChannels(token: string, onUnauthorized: () => void): Channels
 
   useEffect(() => {
     const controller = new AbortController()
+    const mutationVersion = mutationVersionRef.current
     setState((current) => ({
       ...current,
       loading: current.fetchedAt === null,
@@ -124,6 +127,10 @@ export function useChannels(token: string, onUnauthorized: () => void): Channels
     }))
     void listProviderChannels(token, controller.signal)
       .then((channels) => {
+        if (mutationVersion !== mutationVersionRef.current) {
+          setState((current) => ({ ...current, loading: false, refreshing: false }))
+          return
+        }
         setState((current) => ({
           ...current,
           channels,
@@ -141,6 +148,10 @@ export function useChannels(token: string, onUnauthorized: () => void): Channels
           unauthorizedRef.current()
           return
         }
+        if (mutationVersion !== mutationVersionRef.current) {
+          setState((current) => ({ ...current, loading: false, refreshing: false }))
+          return
+        }
         setState((current) => ({
           ...current,
           loading: false,
@@ -156,6 +167,7 @@ export function useChannels(token: string, onUnauthorized: () => void): Channels
     'create',
     async () => {
       const channel = await createProviderChannel(token, input)
+      mutationVersionRef.current += 1
       setState((current) => ({
         ...current,
         channels: [channel, ...current.channels],
@@ -190,15 +202,21 @@ export function useChannels(token: string, onUnauthorized: () => void): Channels
     'credential',
     async () => {
       await rotateProviderChannelCredential(token, channel.id, credential)
-      const channels = await listProviderChannels(token)
-      setState((current) => ({ ...current, channels, fetchedAt: new Date() }))
+      mutationVersionRef.current += 1
+      setState((current) => ({
+        ...current,
+        channels: current.channels.map((item) => item.id === channel.id
+          ? { ...item, credential_configured: true }
+          : item),
+      }))
+      setRefreshVersion((version) => version + 1)
     },
   ), [runOperation, token])
 
-  const discoverModels = useCallback((channel: ProviderChannel) => runOperation(
+  const discoverModels = useCallback((channel: ProviderChannel, signal?: AbortSignal) => runOperation(
     channel.id,
     'models',
-    async () => (await discoverProviderModels(token, channel.id)).data,
+    async () => (await discoverProviderModels(token, channel.id, signal)).data,
   ), [runOperation, token])
 
   return {

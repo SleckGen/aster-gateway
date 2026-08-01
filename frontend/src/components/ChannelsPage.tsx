@@ -1,4 +1,4 @@
-import { useEffect, useMemo, useState, type FormEvent } from 'react'
+import { useEffect, useMemo, useRef, useState, type FormEvent } from 'react'
 import type {
   CreateProviderChannelInput,
   ProviderChannel,
@@ -91,7 +91,7 @@ function CreateChannelDialog({
         <div className="form-grid form-grid--two">
           <label className="field">
             <span>渠道名称</span>
-            <input autoFocus maxLength={80} name="name" placeholder="例如：OpenAI 主线路" required />
+            <input autoFocus data-modal-autofocus="" maxLength={80} name="name" placeholder="例如：OpenAI 主线路" required />
             <small>用于后台识别，同名渠道不区分大小写。</small>
           </label>
           <label className="field">
@@ -186,8 +186,11 @@ function ManageChannelDialog({
   const [credentialError, setCredentialError] = useState<string | null>(null)
   const [modelError, setModelError] = useState<string | null>(null)
   const [models, setModels] = useState<ProviderModel[] | null>(null)
+  const modelRequestRef = useRef<AbortController | null>(null)
   const operation = controller.pending[channel.id]
   const busy = operation !== undefined
+
+  useEffect(() => () => modelRequestRef.current?.abort(), [])
 
   const submitRouting = async (event: FormEvent<HTMLFormElement>) => {
     event.preventDefault()
@@ -219,12 +222,22 @@ function ManageChannelDialog({
   }
 
   const loadModels = async () => {
+    modelRequestRef.current?.abort()
+    const requestController = new AbortController()
+    modelRequestRef.current = requestController
     setModelError(null)
     setModels(null)
     try {
-      setModels(await controller.discoverModels(channel))
+      setModels(await controller.discoverModels(channel, requestController.signal))
     } catch (requestError) {
+      if (requestError instanceof DOMException && requestError.name === 'AbortError') {
+        return
+      }
       setModelError(channelErrorMessage(requestError))
+    } finally {
+      if (modelRequestRef.current === requestController) {
+        modelRequestRef.current = null
+      }
     }
   }
 

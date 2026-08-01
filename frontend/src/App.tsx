@@ -18,6 +18,27 @@ function SessionCheck() {
   )
 }
 
+function SessionUnavailable({ message, onLogout, onRetry }: {
+  message: string
+  onLogout: () => void
+  onRetry: () => void
+}) {
+  return (
+    <main className="session-check session-check--unavailable">
+      <Brand />
+      <section className="session-check__notice" role="alert">
+        <span className="eyebrow">会话验证暂不可用</span>
+        <h1>你的登录状态没有被清除</h1>
+        <p>{message}</p>
+        <div className="session-check__actions">
+          <button className="button button--primary" onClick={onRetry} type="button">重新验证</button>
+          <button className="button button--secondary" onClick={onLogout} type="button">退出并返回登录</button>
+        </div>
+      </section>
+    </main>
+  )
+}
+
 type AuthenticatedConsoleProps = {
   token: string
   user: Extract<ReturnType<typeof useAuth>['state'], { phase: 'authenticated' }>['user']
@@ -90,6 +111,9 @@ export function App() {
   }
   if (auth.state.phase === 'anonymous') {
     return <LoginPage onLogin={auth.login} />
+  }
+  if (auth.state.phase === 'unavailable') {
+    return <SessionUnavailable message={auth.state.message} onLogout={auth.logout} onRetry={auth.retry} />
   }
   return <AuthenticatedConsole token={auth.state.token} user={auth.state.user} onLogout={auth.logout} />
 }

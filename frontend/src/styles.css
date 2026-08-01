@@ -503,6 +503,37 @@ p {
   font-size: 12px;
 }
 
+.session-check--unavailable {
+  padding: 24px;
+}
+
+.session-check__notice {
+  width: min(100%, 520px);
+  padding: 30px;
+  border: 1px solid var(--line-strong);
+  border-radius: 14px;
+  background: var(--surface);
+}
+
+.session-check__notice h1 {
+  margin-bottom: 12px;
+  color: var(--text);
+  font-size: clamp(1.35rem, 4vw, 1.8rem);
+}
+
+.session-check__notice p {
+  margin-bottom: 24px;
+  color: var(--text-muted);
+  font-size: 13px;
+  line-height: 1.7;
+}
+
+.session-check__actions {
+  display: flex;
+  flex-wrap: wrap;
+  gap: 10px;
+}
+
 @keyframes spin { to { transform: rotate(360deg); } }
 
 /* Admin shell */
