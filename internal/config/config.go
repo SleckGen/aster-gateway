@@ -4,9 +4,11 @@ package config
 import (
 	"bytes"
 	"encoding/base64"
+	"errors"
 	"fmt"
 	"net"
 	"net/mail"
+	"net/url"
 	"os"
 	"strconv"
 	"strings"
@@ -74,6 +76,8 @@ type HTTP struct {
 	IdleTimeout time.Duration
 	// ShutdownTimeout 限制优雅关闭等待时间。
 	ShutdownTimeout time.Duration
+	// AllowedOrigins 保存允许跨域访问的精确浏览器来源。
+	AllowedOrigins []string
 }
 
 // Logging 描述日志输出策略。
@@ -219,6 +223,19 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 
 	// 2. 使用集中默认值构造完整配置，显式环境变量会覆盖对应字段。
+	appEnvironment := stringValue("APP_ENV", "development")
+	// corsFallback 仅为本地开发前端提供 loopback 来源，生产环境默认关闭跨域访问。
+	corsFallback := "http://127.0.0.1:5173"
+	if appEnvironment == "production" {
+		corsFallback = ""
+	}
+	allowedOrigins, corsErr := parseAllowedOrigins(
+		stringValue("HTTP_CORS_ALLOWED_ORIGINS", corsFallback),
+		appEnvironment,
+	)
+	if corsErr != nil {
+		issues = append(issues, corsErr.Error())
+	}
 	credentialKeyValue := rawValue("PROVIDER_CREDENTIAL_KEY", defaultDevelopmentProviderCredentialKey)
 	// credentialEncoding 拒绝非零填充位，重新编码比较同时拒绝会被解码器忽略的换行。
 	credentialEncoding := base64.StdEncoding.Strict()
@@ -238,7 +255,7 @@ func Load(lookup LookupFunc) (Config, error) {
 		App: App{
 			Name:    stringValue("APP_NAME", "aster-gateway"),
 			Version: stringValue("APP_VERSION", "dev"),
-			Env:     stringValue("APP_ENV", "development"),
+			Env:     appEnvironment,
 		},
 		HTTP: HTTP{
 			Addr:              stringValue("HTTP_ADDR", "127.0.0.1:8080"),
@@ -247,6 +264,7 @@ func Load(lookup LookupFunc) (Config, error) {
 			WriteTimeout:      durationValue("HTTP_WRITE_TIMEOUT", 30*time.Second),
 			IdleTimeout:       durationValue("HTTP_IDLE_TIMEOUT", 90*time.Second),
 			ShutdownTimeout:   durationValue("HTTP_SHUTDOWN_TIMEOUT", 10*time.Second),
+			AllowedOrigins:    allowedOrigins,
 		},
 		Logging: Logging{Level: stringValue("LOG_LEVEL", "info")},
 		Database: Database{
@@ -463,6 +481,75 @@ func Load(lookup LookupFunc) (Config, error) {
 	}
 	// 11. 只有完全合法的配置才会交给应用启动流程。
 	return cfg, nil
+}
+
+// parseAllowedOrigins 解析逗号分隔的精确来源列表并执行环境相关安全校验。
+func parseAllowedOrigins(raw string, environment string) ([]string, error) {
+	// 1. 空值表示关闭跨域访问，不隐式加入任何通配来源。
+	if strings.TrimSpace(raw) == "" {
+		return nil, nil
+	}
+	// 2. 按输入顺序保留来源，重复项和空项视为配置错误而不是静默修正。
+	parts := strings.Split(raw, ",")
+	origins := make([]string, 0, len(parts))
+	seen := make(map[string]struct{}, len(parts))
+	for _, part := range parts {
+		origin := strings.TrimSpace(part)
+		if origin == "" || origin == "*" || origin == "null" {
+			return nil, errors.New("HTTP_CORS_ALLOWED_ORIGINS must contain exact non-null origins")
+		}
+		if _, exists := seen[origin]; exists {
+			return nil, errors.New("HTTP_CORS_ALLOWED_ORIGINS must not contain duplicate origins")
+		}
+		if !validAllowedOrigin(origin, environment) {
+			return nil, errors.New("HTTP_CORS_ALLOWED_ORIGINS must contain origin-only HTTPS URLs; development and test may use loopback HTTP")
+		}
+		seen[origin] = struct{}{}
+		origins = append(origins, origin)
+	}
+	return origins, nil
+}
+
+// validAllowedOrigin 判断来源是否只有 scheme、host 和可选端口，并满足当前环境的传输要求。
+func validAllowedOrigin(origin string, environment string) bool {
+	// 1. 浏览器 Origin 不包含路径、认证信息、查询或片段，配置也必须保持同一规范。
+	parsed, err := url.Parse(origin)
+	if err != nil ||
+		parsed.Opaque != "" ||
+		parsed.User != nil ||
+		parsed.Hostname() == "" ||
+		parsed.Path != "" ||
+		parsed.RawPath != "" ||
+		parsed.ForceQuery ||
+		parsed.RawQuery != "" ||
+		parsed.Fragment != "" ||
+		!validOriginPort(parsed.Port()) {
+		return false
+	}
+	// 2. HTTPS 在所有环境允许；生产环境不接受任何明文来源。
+	if parsed.Scheme == "https" {
+		return true
+	}
+	if parsed.Scheme != "http" || environment == "production" {
+		return false
+	}
+	// 3. 非生产环境的明文来源只允许 localhost 或字面量 loopback 地址。
+	host := strings.TrimSuffix(strings.ToLower(parsed.Hostname()), ".")
+	if host == "localhost" {
+		return true
+	}
+	address := net.ParseIP(host)
+	return address != nil && address.IsLoopback()
+}
+
+// validOriginPort 判断来源中的可选端口是否处于浏览器可连接的有效范围。
+func validOriginPort(port string) bool {
+	// 1. 缺省端口由 scheme 决定；显式端口只接受十进制有效范围。
+	if port == "" {
+		return true
+	}
+	value, err := strconv.Atoi(port)
+	return err == nil && value >= 1 && value <= 65535
 }
 
 // ValidationError 表示一个或多个配置字段不合法。

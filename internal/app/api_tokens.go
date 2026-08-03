@@ -80,8 +80,7 @@ func registerAPITokenRoutes(
 				}
 				// request 只包含归属、名称和可选过期时间，不接受客户端提供 secret。
 				var request createAPITokenRequest
-				if err := httpx.DecodeJSON(w, r, &request); err != nil {
-					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+				if !decodeManagementJSON(w, r, &request) {
 					return
 				}
 				// created.Plaintext 只允许进入本次创建响应。
@@ -148,7 +147,10 @@ func registerAPITokenRoutes(
 				return
 			}
 			var request updateAPITokenQuotaRequest
-			if err := httpx.DecodeJSON(w, r, &request); err != nil || len(request.OutputTokenLimit) == 0 {
+			if !decodeManagementJSON(w, r, &request) {
+				return
+			}
+			if len(request.OutputTokenLimit) == 0 {
 				httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "output_token_limit is required"))
 				return
 			}

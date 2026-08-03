@@ -98,7 +98,8 @@ func TestNewHTTPServerPreservesLifecycleTimeouts(t *testing.T) {
 		server.ReadHeaderTimeout != httpConfig.ReadHeaderTimeout ||
 		server.ReadTimeout != httpConfig.ReadTimeout ||
 		server.WriteTimeout != httpConfig.WriteTimeout ||
-		server.IdleTimeout != httpConfig.IdleTimeout {
+		server.IdleTimeout != httpConfig.IdleTimeout ||
+		server.MaxHeaderBytes != maxHTTPHeaderBytes {
 		t.Fatalf("server = %+v", server)
 	}
 }

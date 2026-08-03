@@ -89,6 +89,7 @@ async function request(path: string, options: RequestOptions = {}): Promise<Resp
       headers,
       credentials: 'same-origin',
       cache: 'no-store',
+      referrerPolicy: 'no-referrer',
     })
   } catch (error) {
     if (error instanceof DOMException && error.name === 'AbortError') {

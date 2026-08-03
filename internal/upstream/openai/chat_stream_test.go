@@ -5,6 +5,7 @@ import (
 	"context"
 	"errors"
 	"io"
+	"net"
 	"net/http"
 	"net/http/httptest"
 	"strings"
@@ -538,6 +539,9 @@ func TestNewStreamingHTTPClientBoundsHeadersAndRejectsRedirect(t *testing.T) {
 	}))
 	t.Cleanup(slowServer.Close)
 	streamHTTPClient := NewStreamingHTTPClient(20 * time.Millisecond)
+	// 本测试只验证响应头与重定向边界，显式替换拨号器以连接 httptest 本机服务；公网守卫由 netguard 专项测试覆盖。
+	transport := streamHTTPClient.Transport.(*http.Transport)
+	transport.DialContext = (&net.Dialer{Timeout: 20 * time.Millisecond}).DialContext
 	request, err := http.NewRequest(http.MethodGet, slowServer.URL, nil)
 	if err != nil {
 		t.Fatalf("new slow request: %v", err)

@@ -119,7 +119,7 @@ function CreateChannelDialog({
             type="url"
             value={baseURL}
           />
-          <small>必须是 HTTPS 根地址，不能包含凭据、查询参数或片段。</small>
+          <small>必须是公网 HTTPS 根地址；本机、内网、凭据、查询参数和片段都会被拒绝。</small>
         </label>
 
         <label className="field">

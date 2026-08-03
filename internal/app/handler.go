@@ -63,6 +63,8 @@ type Dependencies struct {
 	Router *routing.Service
 	// WriteTimeout 限制每次实际响应写入客户端占用连接的时间。
 	WriteTimeout time.Duration
+	// AllowedOrigins 保存允许浏览器跨域访问的精确来源。
+	AllowedOrigins []string
 }
 
 // healthResponse 是存活检查的公开响应。
@@ -166,11 +168,19 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})
 
-	// 7. 先应用访问日志和惰性写入时限，再让模型请求准备层访问原始 net/http 连接能力。
-	return withRequestMetadata(
-		logger,
-		prepareOpenAIModelRequest(
-			accessLog(logger, mux, dependencies.WriteTimeout, dependencies.Audit, metrics),
+	// 7. 安全头覆盖全部响应；元数据、访问日志与指标同时观察 CORS 拒绝和预检请求。
+	return securityHeaders(
+		withRequestMetadata(
+			logger,
+			prepareOpenAIModelRequest(
+				accessLog(
+					logger,
+					cors(dependencies.AllowedOrigins, mux),
+					dependencies.WriteTimeout,
+					dependencies.Audit,
+					metrics,
+				),
+			),
 		),
 	)
 }

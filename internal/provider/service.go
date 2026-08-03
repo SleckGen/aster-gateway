@@ -6,9 +6,14 @@ import (
 	"encoding/hex"
 	"errors"
 	"fmt"
+	"net/netip"
 	"net/url"
+	"strconv"
 	"strings"
+	"unicode"
 	"unicode/utf8"
+
+	"aster-gateway/internal/netguard"
 )
 
 // 渠道输入边界常量集中描述领域约束。
@@ -27,21 +32,42 @@ type Service struct {
 	store Store
 	// protector 提供凭据认证加密能力。
 	protector Protector
+	// allowPrivateBaseURLs 仅供隔离测试使用；正式构造路径始终拒绝非公网地址。
+	allowPrivateBaseURLs bool
+}
+
+// Options 描述服务商渠道服务的可选安全行为。
+type Options struct {
+	// AllowPrivateBaseURLs 允许测试夹具使用本机 TLS 服务，生产代码不得启用。
+	AllowPrivateBaseURLs bool
 }
 
 // NewService 校验依赖并创建服务商渠道服务。
 func NewService(store Store, protector Protector) (*Service, error) {
+	// 1. 默认构造器始终使用拒绝私网地址的生产安全策略。
+	return NewServiceWithOptions(store, protector, Options{})
+}
+
+// NewServiceWithOptions 校验依赖并创建可为隔离测试显式放宽地址限制的渠道服务。
+func NewServiceWithOptions(store Store, protector Protector, options Options) (*Service, error) {
 	// 仓储和加密器都属于请求处理前必须完成的依赖。
 	if store == nil || protector == nil {
 		return nil, errors.New("provider channel dependencies must not be nil")
 	}
-	return &Service{store: store, protector: protector}, nil
+	return &Service{
+		store:                store,
+		protector:            protector,
+		allowPrivateBaseURLs: options.AllowPrivateBaseURLs,
+	}, nil
 }
 
 // Create 校验渠道输入、加密凭据并保存公开元数据。
 func (s *Service) Create(ctx context.Context, input CreateInput) (Channel, error) {
 	// 1. 规范化并校验不敏感的渠道元数据。
-	name, providerKind, baseURL, status, priority, weight, err := normalizeChannel(input)
+	name, providerKind, baseURL, status, priority, weight, err := normalizeChannel(
+		input,
+		s.allowPrivateBaseURLs,
+	)
 	if err != nil {
 		return Channel{}, err
 	}
@@ -249,11 +275,20 @@ func (s *Service) resolveCredential(channel Channel) (ResolvedChannel, error) {
 }
 
 // normalizeChannel 规范化并校验渠道公开字段。
-func normalizeChannel(input CreateInput) (string, Kind, string, Status, int, int, error) {
+func normalizeChannel(
+	input CreateInput,
+	allowPrivateBaseURL bool,
+) (string, Kind, string, Status, int, int, error) {
 	// 1. 名称按 Unicode 字符计数并清理首尾空白。
 	name := strings.TrimSpace(input.Name)
 	if utf8.RuneCountInString(name) == 0 || utf8.RuneCountInString(name) > maxNameRunes {
 		return "", "", "", "", 0, 0, &ValidationError{Message: "name must contain between 1 and 80 characters"}
+	}
+	for _, character := range name {
+		// 控制字符和双向格式字符会制造日志、界面和审计记录歧义，因此名称中一律拒绝。
+		if unicode.IsControl(character) || unicode.In(character, unicode.Cf) {
+			return "", "", "", "", 0, 0, &ValidationError{Message: "name must not contain control or formatting characters"}
+		}
 	}
 	// 2. 当前版本只接受已经实现独立适配器边界的服务商类型。
 	if !input.Provider.Valid() {
@@ -267,8 +302,10 @@ func normalizeChannel(input CreateInput) (string, Kind, string, Status, int, int
 		parsed.User != nil ||
 		parsed.ForceQuery ||
 		parsed.RawQuery != "" ||
-		parsed.Fragment != "" {
-		return "", "", "", "", 0, 0, &ValidationError{Message: "base_url must be an HTTPS URL without credentials, query, or fragment"}
+		parsed.Fragment != "" ||
+		!validProviderPort(parsed.Port()) ||
+		!validProviderHost(parsed.Hostname(), allowPrivateBaseURL) {
+		return "", "", "", "", 0, 0, &ValidationError{Message: "base_url must be a public HTTPS URL without credentials, query, or fragment"}
 	}
 	baseURL := strings.TrimRight(parsed.String(), "/")
 	// 4. 空状态使用安全的默认禁用值。
@@ -334,7 +371,62 @@ func validateCredential(value string) error {
 	if strings.TrimSpace(value) != value || len([]byte(value)) < minCredentialBytes || len([]byte(value)) > maxCredentialBytes {
 		return &ValidationError{Message: "credential must contain between 8 and 4096 bytes without surrounding whitespace"}
 	}
+	for _, character := range value {
+		// 任意 Unicode 控制字符都可能破坏请求头或日志边界，凭据不允许包含。
+		if unicode.IsControl(character) {
+			return &ValidationError{Message: "credential must not contain control characters"}
+		}
+	}
 	return nil
+}
+
+// validProviderPort 判断可选 URL 端口是否处于 TCP 有效范围。
+func validProviderPort(port string) bool {
+	// 1. 省略端口时由 HTTPS 使用标准 443。
+	if port == "" {
+		return true
+	}
+	// 2. 显式端口只接受十进制 1 到 65535。
+	value, err := strconv.Atoi(port)
+	return err == nil && value >= 1 && value <= 65535
+}
+
+// validProviderHost 判断渠道主机是否为可安全保存的公网 IP 或规范 DNS 名称。
+func validProviderHost(host string, allowPrivate bool) bool {
+	// 1. IP 字面量使用与拨号层相同的公网分类；测试选项只跳过公网限制。
+	if address, err := netip.ParseAddr(host); err == nil {
+		return allowPrivate || netguard.IsPublicAddress(address)
+	}
+
+	// 2. DNS 名称统一小写并去除根标签点，拒绝内部保留后缀和无点主机名。
+	host = strings.TrimSuffix(strings.ToLower(host), ".")
+	if host == "" || !strings.Contains(host, ".") {
+		return false
+	}
+	internalSuffixes := []string{".localhost", ".local", ".internal", ".home.arpa", ".lan"}
+	for _, suffix := range internalSuffixes {
+		if strings.HasSuffix(host, suffix) {
+			return false
+		}
+	}
+
+	// 3. 每个 DNS 标签必须使用 ASCII 字母、数字或中划线，且中划线不能出现在边界。
+	if len(host) > 253 {
+		return false
+	}
+	for _, label := range strings.Split(host, ".") {
+		if len(label) == 0 || len(label) > 63 || label[0] == '-' || label[len(label)-1] == '-' {
+			return false
+		}
+		for _, character := range label {
+			if (character < 'a' || character > 'z') &&
+				(character < '0' || character > '9') &&
+				character != '-' {
+				return false
+			}
+		}
+	}
+	return true
 }
 
 // newID 生成 128 位随机渠道 ID。

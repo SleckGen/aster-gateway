@@ -613,6 +613,8 @@ func TestServiceRejectsInvalidCreateInput(t *testing.T) {
 		expectedMessage string
 	}{
 		{name: "empty name", mutate: func(input *CreateInput) { input.Name = " " }},
+		{name: "name control character", mutate: func(input *CreateInput) { input.Name = "OpenAI\nshadow" }},
+		{name: "name direction override", mutate: func(input *CreateInput) { input.Name = "OpenAI\u202e" }},
 		{
 			name:            "provider",
 			mutate:          func(input *CreateInput) { input.Provider = "unknown" },
@@ -624,8 +626,15 @@ func TestServiceRejectsInvalidCreateInput(t *testing.T) {
 		{name: "URL empty query", mutate: func(input *CreateInput) { input.BaseURL = "https://api.openai.com/v1?" }},
 		{name: "URL query", mutate: func(input *CreateInput) { input.BaseURL = "https://api.openai.com/v1?region=default" }},
 		{name: "URL fragment", mutate: func(input *CreateInput) { input.BaseURL = "https://api.openai.com/v1#models" }},
+		{name: "URL invalid port", mutate: func(input *CreateInput) { input.BaseURL = "https://api.openai.com:70000/v1" }},
+		{name: "URL loopback IP", mutate: func(input *CreateInput) { input.BaseURL = "https://127.0.0.1/v1" }},
+		{name: "URL private IP", mutate: func(input *CreateInput) { input.BaseURL = "https://10.0.0.8/v1" }},
+		{name: "URL localhost", mutate: func(input *CreateInput) { input.BaseURL = "https://localhost/v1" }},
+		{name: "URL internal suffix", mutate: func(input *CreateInput) { input.BaseURL = "https://models.internal/v1" }},
+		{name: "URL dotless host", mutate: func(input *CreateInput) { input.BaseURL = "https://models/v1" }},
 		{name: "short credential", mutate: func(input *CreateInput) { input.Credential = "short" }},
 		{name: "credential whitespace", mutate: func(input *CreateInput) { input.Credential = " test-provider-secret " }},
+		{name: "credential control character", mutate: func(input *CreateInput) { input.Credential = "test-provider\nsecret" }},
 		{name: "status", mutate: func(input *CreateInput) { input.Status = "unknown" }},
 		{name: "negative priority", mutate: func(input *CreateInput) { value := -1; input.Priority = &value }},
 		{name: "priority too large", mutate: func(input *CreateInput) { value := 1001; input.Priority = &value }},

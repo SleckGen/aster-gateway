@@ -99,8 +99,7 @@ func registerProviderChannelRoutes(
 				}
 				// request 的凭据只在当前处理栈中短暂存在。
 				var request createProviderChannelRequest
-				if err := httpx.DecodeJSON(w, r, &request); err != nil {
-					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+				if !decodeManagementJSON(w, r, &request) {
 					return
 				}
 				channel, err := channelService.Create(r.Context(), provider.CreateInput{
@@ -178,8 +177,7 @@ func registerProviderChannelRoutes(
 					return
 				}
 				var request updateProviderChannelStatusRequest
-				if err := httpx.DecodeJSON(w, r, &request); err != nil {
-					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+				if !decodeManagementJSON(w, r, &request) {
 					return
 				}
 				channel, err := channelService.SetStatus(r.Context(), parts[0], request.Status)
@@ -199,8 +197,7 @@ func registerProviderChannelRoutes(
 				}
 				// 1. 指针字段用于区分必填零优先级与字段缺失。
 				var request updateProviderChannelRoutingRequest
-				if err := httpx.DecodeJSON(w, r, &request); err != nil {
-					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+				if !decodeManagementJSON(w, r, &request) {
 					return
 				}
 				if request.Priority == nil || request.Weight == nil {
@@ -230,8 +227,7 @@ func registerProviderChannelRoutes(
 					return
 				}
 				var request rotateProviderCredentialRequest
-				if err := httpx.DecodeJSON(w, r, &request); err != nil {
-					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+				if !decodeManagementJSON(w, r, &request) {
 					return
 				}
 				if err := channelService.RotateCredential(r.Context(), parts[0], request.Credential); err != nil {

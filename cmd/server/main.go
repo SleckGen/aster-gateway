@@ -30,6 +30,9 @@ import (
 	"aster-gateway/internal/usage"
 )
 
+// maxHTTPHeaderBytes 限制单个入站请求头总大小，降低超大头部占用连接与内存的风险。
+const maxHTTPHeaderBytes = 64 << 10
+
 // main 加载配置和日志器，建立信号上下文并运行服务。
 func main() {
 	// 1. 在创建业务依赖前读取并校验全部环境配置。
@@ -373,6 +376,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		OpenAI:           modelRouting.OpenAI,
 		Router:           modelRouting.Router,
 		WriteTimeout:     cfg.HTTP.WriteTimeout,
+		AllowedOrigins:   cfg.HTTP.AllowedOrigins,
 	})
 	server := newHTTPServer(cfg.HTTP, handler)
 
@@ -412,6 +416,7 @@ func newHTTPServer(httpConfig config.HTTP, handler http.Handler) *http.Server {
 		ReadTimeout:       httpConfig.ReadTimeout,
 		WriteTimeout:      httpConfig.WriteTimeout,
 		IdleTimeout:       httpConfig.IdleTimeout,
+		MaxHeaderBytes:    maxHTTPHeaderBytes,
 	}
 	return server
 }

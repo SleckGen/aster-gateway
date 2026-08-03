@@ -46,6 +46,8 @@ const (
 	CodeProviderUnavailable = "provider_unavailable"
 	// CodeRateLimitExceeded 表示请求频率已经超过入口安全上限。
 	CodeRateLimitExceeded = "rate_limit_exceeded"
+	// CodeRequestTooLarge 表示请求正文超过接口允许的硬上限。
+	CodeRequestTooLarge = "request_too_large"
 	// CodeTokenNotFound 表示指定的下游 API 令牌不存在。
 	CodeTokenNotFound = "api_token_not_found"
 	// CodeTokenOwnerUnavailable 表示令牌所属用户不存在或已被禁用。
@@ -58,6 +60,8 @@ const (
 	CodeCannotDisableCurrentUser = "cannot_disable_current_user"
 	// CodeUnauthorized 表示请求没有提供有效的后台身份。
 	CodeUnauthorized = "unauthorized"
+	// CodeUnsupportedMediaType 表示请求正文没有使用接口要求的媒体类型。
+	CodeUnsupportedMediaType = "unsupported_media_type"
 )
 
 // Error 保存 HTTP 状态码、稳定错误码、公开消息以及可选的内部原因。

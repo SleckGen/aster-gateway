@@ -14,6 +14,7 @@ import (
 	"time"
 
 	"aster-gateway/internal/modelapi"
+	"aster-gateway/internal/netguard"
 	"aster-gateway/internal/provider"
 )
 
@@ -71,9 +72,10 @@ type upstreamErrorEnvelope struct {
 
 // NewHTTPClient 创建带总超时且拒绝重定向的生产上游客户端。
 func NewHTTPClient(timeout time.Duration) *http.Client {
-	// 1. ErrUseLastResponse 保留首个重定向响应，并阻止 API Key 被发送到目标地址。
+	// 1. 公网守卫在每次拨号时重新校验 DNS，并禁用可能绕过目标判定的环境代理。
 	return &http.Client{
-		Timeout: timeout,
+		Transport: netguard.NewTransport(timeout),
+		Timeout:   timeout,
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},
@@ -82,17 +84,9 @@ func NewHTTPClient(timeout time.Duration) *http.Client {
 
 // NewStreamingHTTPClient 创建只限制连接和响应头阶段且拒绝重定向的流式客户端。
 func NewStreamingHTTPClient(stageTimeout time.Duration) *http.Client {
-	// 1. 克隆标准传输，保留代理、连接池、TLS 和 HTTP/2 的安全默认行为。
-	transport := http.DefaultTransport.(*http.Transport).Clone()
-	// 2. 分别限制新连接、TLS 握手和响应头等待，不设置会截断正文流的客户端总时限。
-	transport.DialContext = (&net.Dialer{
-		Timeout:   stageTimeout,
-		KeepAlive: 30 * time.Second,
-	}).DialContext
-	transport.TLSHandshakeTimeout = stageTimeout
-	transport.ResponseHeaderTimeout = stageTimeout
+	// 1. 流式客户端不设置正文总时限，但连接、TLS 和响应头阶段仍受同一公网守卫保护。
 	return &http.Client{
-		Transport: transport,
+		Transport: netguard.NewTransport(stageTimeout),
 		CheckRedirect: func(_ *http.Request, _ []*http.Request) error {
 			return http.ErrUseLastResponse
 		},

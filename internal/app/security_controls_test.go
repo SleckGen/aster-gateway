@@ -73,6 +73,7 @@ func TestLoginSourceLimitRunsBeforeBodyDecode(t *testing.T) {
 	controls := newTestAbuseControls(t, 1, 10, 100, 100, 10, 2)
 	handler := handlerWithControls(fixture, controls)
 	first := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", strings.NewReader("{"))
+	first.Header.Set("Content-Type", "application/json")
 	first.RemoteAddr = "198.51.100.7:1234"
 	firstRecorder := httptest.NewRecorder()
 	handler.ServeHTTP(firstRecorder, first)
@@ -108,6 +109,7 @@ func TestSuccessfulLoginResetsIdentityWindow(t *testing.T) {
 			t.Fatalf("marshal login: %v", err)
 		}
 		req := httptest.NewRequest(http.MethodPost, "/api/v1/auth/login", bytes.NewReader(body))
+		req.Header.Set("Content-Type", "application/json")
 		req.RemoteAddr = "203.0.113.9:4567"
 		recorder := httptest.NewRecorder()
 		handler.ServeHTTP(recorder, req)

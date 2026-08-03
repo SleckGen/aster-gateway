@@ -182,7 +182,11 @@ func newAuthFixtureWithRouterFactory(
 	if err != nil {
 		t.Fatalf("new credential cipher: %v", err)
 	}
-	providerChannels, err := provider.NewService(database, protector)
+	providerChannels, err := provider.NewServiceWithOptions(
+		database,
+		protector,
+		provider.Options{AllowPrivateBaseURLs: true},
+	)
 	if err != nil {
 		t.Fatalf("new provider channel service: %v", err)
 	}
@@ -553,11 +557,15 @@ func request(handler http.Handler, method, path, body, token string) *httptest.R
 	var reader *strings.Reader
 	reader = strings.NewReader(body)
 	req := httptest.NewRequest(method, path, reader)
-	// 2. 仅在提供令牌时设置 Authorization 头。
+	// 2. 非空正文按管理接口契约声明 JSON；空正文保持无媒体类型。
+	if body != "" {
+		req.Header.Set("Content-Type", "application/json")
+	}
+	// 3. 仅在提供令牌时设置 Authorization 头。
 	if token != "" {
 		req.Header.Set("Authorization", "Bearer "+token)
 	}
-	// 3. 执行处理器并返回完整响应记录。
+	// 4. 执行处理器并返回完整响应记录。
 	recorder := httptest.NewRecorder()
 	handler.ServeHTTP(recorder, req)
 	return recorder

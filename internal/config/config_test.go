@@ -20,6 +20,9 @@ func TestLoadDefaults(t *testing.T) {
 	if cfg.HTTP.Addr != "127.0.0.1:8080" || cfg.HTTP.ShutdownTimeout != 10*time.Second {
 		t.Fatalf("unexpected HTTP config: %+v", cfg.HTTP)
 	}
+	if len(cfg.HTTP.AllowedOrigins) != 1 || cfg.HTTP.AllowedOrigins[0] != "http://127.0.0.1:5173" {
+		t.Fatalf("unexpected development CORS origins: %#v", cfg.HTTP.AllowedOrigins)
+	}
 	if cfg.Database.Driver != "sqlite" || cfg.Database.MaxOpenConns != 1 {
 		t.Fatalf("unexpected database config: %+v", cfg.Database)
 	}
@@ -75,6 +78,7 @@ func TestLoadOverrides(t *testing.T) {
 		"ABUSE_MODEL_GLOBAL_CONCURRENCY": "120",
 		"HTTP_ADDR":                      "0.0.0.0:9000",
 		"HTTP_SHUTDOWN_TIMEOUT":          "15s",
+		"HTTP_CORS_ALLOWED_ORIGINS":      "https://console.example.com,https://ops.example.com:8443",
 		"LOG_LEVEL":                      "debug",
 		"DATABASE_DSN":                   "file:data/gateway.db",
 		"DATABASE_MAX_OPEN_CONNS":        "4",
@@ -91,6 +95,9 @@ func TestLoadOverrides(t *testing.T) {
 	}
 	if cfg.App.Env != "production" || cfg.HTTP.Addr != "0.0.0.0:9000" || cfg.Logging.Level != "debug" {
 		t.Fatalf("overrides not applied: %+v", cfg)
+	}
+	if len(cfg.HTTP.AllowedOrigins) != 2 || cfg.HTTP.AllowedOrigins[1] != "https://ops.example.com:8443" {
+		t.Fatalf("CORS origins not applied: %#v", cfg.HTTP.AllowedOrigins)
 	}
 	if cfg.Database.MaxOpenConns != 4 || cfg.Database.MaxIdleConns != 2 {
 		t.Fatalf("database overrides not applied: %+v", cfg.Database)
@@ -115,6 +122,74 @@ func TestLoadOverrides(t *testing.T) {
 		cfg.Abuse.ModelTokenLimit != 80 || cfg.Abuse.ModelWindow != 2*time.Minute ||
 		cfg.Abuse.ModelTokenConcurrency != 8 || cfg.Abuse.ModelGlobalConcurrency != 120 {
 		t.Fatalf("abuse override not applied: %+v", cfg.Abuse)
+	}
+}
+
+// TestLoadUsesClosedCORSDefaultInProduction 验证生产环境未配置来源时默认禁止跨域访问。
+func TestLoadUsesClosedCORSDefaultInProduction(t *testing.T) {
+	// Arrange：补齐生产环境要求的两类显式密钥。
+	values := map[string]string{
+		"APP_ENV":                 "production",
+		"AUTH_JWT_SECRET":         "production-secret-with-at-least-32-bytes",
+		"PROVIDER_CREDENTIAL_KEY": "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
+	}
+
+	// Act：不提供任何 CORS 来源加载配置。
+	cfg, err := Load(func(key string) (string, bool) {
+		value, exists := values[key]
+		return value, exists
+	})
+
+	// Assert：生产配置合法且来源集合为空。
+	if err != nil {
+		t.Fatalf("Load() error = %v", err)
+	}
+	if len(cfg.HTTP.AllowedOrigins) != 0 {
+		t.Fatalf("production CORS origins = %#v", cfg.HTTP.AllowedOrigins)
+	}
+}
+
+// TestLoadRejectsUnsafeCORSOrigins 验证通配、歧义结构和生产明文来源在启动前被拒绝。
+func TestLoadRejectsUnsafeCORSOrigins(t *testing.T) {
+	// tests 描述环境与单个不安全来源组合。
+	tests := []struct {
+		// name 是配置拒绝场景。
+		name string
+		// environment 是待加载运行环境。
+		environment string
+		// origins 是待校验逗号分隔来源。
+		origins string
+	}{
+		{name: "wildcard", environment: "development", origins: "*"},
+		{name: "null", environment: "development", origins: "null"},
+		{name: "path", environment: "development", origins: "https://console.example.com/app"},
+		{name: "userinfo", environment: "development", origins: "https://user@console.example.com"},
+		{name: "invalid port", environment: "development", origins: "https://console.example.com:70000"},
+		{name: "duplicate", environment: "development", origins: "https://console.example.com,https://console.example.com"},
+		{name: "remote development HTTP", environment: "development", origins: "http://console.example.com"},
+		{name: "production HTTP", environment: "production", origins: "http://127.0.0.1:5173"},
+	}
+	for _, testCase := range tests {
+		t.Run(testCase.name, func(t *testing.T) {
+			// Arrange：生产子测试补齐必需密钥，避免结果依赖默认密钥错误。
+			values := map[string]string{
+				"APP_ENV":                   testCase.environment,
+				"HTTP_CORS_ALLOWED_ORIGINS": testCase.origins,
+				"AUTH_JWT_SECRET":           "production-secret-with-at-least-32-bytes",
+				"PROVIDER_CREDENTIAL_KEY":   "YWJjZGVmZ2hpamtsbW5vcHFyc3R1dnd4eXowMTIzNDU=",
+			}
+
+			// Act：加载包含不安全来源的配置。
+			_, err := Load(func(key string) (string, bool) {
+				value, exists := values[key]
+				return value, exists
+			})
+
+			// Assert：聚合错误明确指向 CORS 配置键。
+			if err == nil || !strings.Contains(err.Error(), "HTTP_CORS_ALLOWED_ORIGINS") {
+				t.Fatalf("Load() error = %v", err)
+			}
+		})
 	}
 }
 

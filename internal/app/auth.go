@@ -83,8 +83,7 @@ func registerIdentityRoutes(
 		}
 		// request 只在当前请求生命周期内保存明文密码。
 		var request loginRequest
-		if err := httpx.DecodeJSON(w, r, &request); err != nil {
-			httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+		if !decodeManagementJSON(w, r, &request) {
 			return
 		}
 		// 规范化邮箱只以 SHA-256 摘要进入限制器，内存中不保存邮箱原文。
@@ -141,8 +140,7 @@ func registerIdentityRoutes(
 			authenticate(logger, service, requireAdmin(func(w http.ResponseWriter, r *http.Request, _ identity.User) {
 				// request 保存本次创建输入，明文密码不会进入响应或日志。
 				var request createUserRequest
-				if err := httpx.DecodeJSON(w, r, &request); err != nil {
-					httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+				if !decodeManagementJSON(w, r, &request) {
 					return
 				}
 				user, err := service.CreateUser(r.Context(), request.Email, request.Password, request.Role)
@@ -178,8 +176,7 @@ func registerIdentityRoutes(
 
 			// 6. 严格解码状态，并阻止当前管理员主动销毁自己的管理会话。
 			var request updateUserStatusRequest
-			if err := httpx.DecodeJSON(w, r, &request); err != nil {
-				httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+			if !decodeManagementJSON(w, r, &request) {
 				return
 			}
 			userID := parts[0]
