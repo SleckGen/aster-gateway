@@ -1,14 +1,17 @@
 package app
 
 import (
+	"bytes"
 	"context"
 	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
+	"strings"
 	"testing"
 	"time"
 
+	"aster-gateway/internal/observability"
 	openaiupstream "aster-gateway/internal/upstream/openai"
 )
 
@@ -28,6 +31,61 @@ type streamingControlWriter struct {
 	writeDeadline time.Time
 	// writeDeadlines 保存全部设置历史，用于确认惰性设置和请求结束清理。
 	writeDeadlines []time.Time
+}
+
+// TestRequestRouteNormalizesMemberAndUnknownPaths 验证指标路由不会保留实体 ID 或未知路径。
+func TestRequestRouteNormalizesMemberAndUnknownPaths(t *testing.T) {
+	// tests 覆盖精确端点、成员资源、畸形成员和未知路径。
+	tests := map[string]string{
+		"/healthz":                                      "/healthz",
+		"/api/v1/admin/users/user-secret/status":        "/api/v1/admin/users/{id}/status",
+		"/api/v1/admin/api-tokens/token-secret":         "/api/v1/admin/api-tokens/{id}",
+		"/api/v1/admin/api-tokens/token-secret/quota":   "/api/v1/admin/api-tokens/{id}/quota",
+		"/api/v1/admin/channels/channel-secret/models":  "/api/v1/admin/channels/{id}/models",
+		"/api/v1/admin/channels/channel-secret/unknown": "unmatched",
+		"/unknown/private-value":                        "unmatched",
+	}
+	for path, want := range tests {
+		if got := requestRoute(path); got != want {
+			t.Errorf("requestRoute(%q) = %q, want %q", path, got, want)
+		}
+		if want == "unmatched" && strings.Contains(requestRoute(path), "secret") {
+			t.Errorf("requestRoute(%q) exposed private segment", path)
+		}
+	}
+}
+
+// TestAccessLogCompletesMetricsAfterPanic 验证异常处理器不会永久占用在途指标。
+func TestAccessLogCompletesMetricsAfterPanic(t *testing.T) {
+	// Arrange：构造会 panic 的下游处理器和可检查的指标、日志缓冲区。
+	metricRegistry := observability.NewMetrics(
+		observability.Info{Service: "aster-gateway", Version: "test"},
+		time.Now(),
+	)
+	var logs bytes.Buffer
+	handler := accessLog(
+		slog.New(slog.NewTextHandler(&logs, nil)),
+		http.HandlerFunc(func(http.ResponseWriter, *http.Request) { panic("test panic") }),
+		0,
+		nil,
+		metricRegistry,
+	)
+	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+
+	// Act：捕获测试 panic，让延迟收尾逻辑先完整执行。
+	func() {
+		defer func() { _ = recover() }()
+		handler.ServeHTTP(httptest.NewRecorder(), request)
+	}()
+
+	// Assert：异常请求按 500 计数，在途数归零，日志保留异常状态。
+	snapshot := metricRegistry.HTTPSnapshot()
+	if snapshot.RequestsTotal != 1 || snapshot.ErrorsTotal != 1 || snapshot.InFlight != 0 {
+		t.Fatalf("HTTP snapshot = %+v", snapshot)
+	}
+	if !strings.Contains(logs.String(), "status=500") {
+		t.Fatalf("access log = %q", logs.String())
+	}
 }
 
 // Header 返回可修改的响应头集合。
@@ -161,6 +219,7 @@ func TestAccessLogRearmsDeadlineForServerFinalFlush(t *testing.T) {
 			_ = http.NewResponseController(w).SetWriteDeadline(time.Time{})
 		}),
 		time.Second,
+		nil,
 		nil,
 	)
 	request := httptest.NewRequest(http.MethodGet, "/", nil)

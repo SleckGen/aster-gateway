@@ -940,6 +940,74 @@ p {
   font-size: 9px;
 }
 
+.panel.diagnostics-panel {
+  min-height: 0;
+}
+
+.diagnostics-state {
+  padding: 6px 9px;
+  border: 1px solid rgba(82, 214, 169, 0.18);
+  border-radius: 6px;
+  color: #69d5b2;
+  font-family: var(--mono);
+  font-size: 9px;
+  background: rgba(82, 214, 169, 0.07);
+}
+
+.diagnostics-state--degraded {
+  border-color: rgba(230, 183, 95, 0.2);
+  color: #d8b369;
+  background: rgba(230, 183, 95, 0.07);
+}
+
+.diagnostics-grid {
+  display: grid;
+  grid-template-columns: repeat(4, minmax(0, 1fr));
+}
+
+.diagnostic-cell {
+  min-width: 0;
+  padding: 18px 19px;
+  border-right: 1px solid var(--line);
+  border-bottom: 1px solid var(--line);
+}
+
+.diagnostic-cell:nth-child(4n) {
+  border-right: 0;
+}
+
+.diagnostic-cell:nth-last-child(-n + 4) {
+  border-bottom: 0;
+}
+
+.diagnostic-cell > span,
+.diagnostic-cell small {
+  display: block;
+  overflow: hidden;
+  color: #607480;
+  font-size: 9px;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
+.diagnostic-cell > span {
+  margin-bottom: 9px;
+  font-weight: 650;
+}
+
+.diagnostic-cell strong {
+  display: block;
+  margin-bottom: 7px;
+  overflow: hidden;
+  color: #dce8ed;
+  font-family: var(--mono);
+  font-size: 18px;
+  font-weight: 560;
+  letter-spacing: -0.035em;
+  text-overflow: ellipsis;
+  white-space: nowrap;
+}
+
 .dashboard-grid {
   display: grid;
   grid-template-columns: minmax(0, 1.35fr) minmax(340px, 0.65fr);
@@ -2508,6 +2576,26 @@ td:nth-child(2) span {
     min-height: auto;
   }
 
+  .diagnostics-grid {
+    grid-template-columns: repeat(2, minmax(0, 1fr));
+  }
+
+  .diagnostic-cell:nth-child(4n) {
+    border-right: 1px solid var(--line);
+  }
+
+  .diagnostic-cell:nth-child(2n) {
+    border-right: 0;
+  }
+
+  .diagnostic-cell:nth-last-child(-n + 4) {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .diagnostic-cell:nth-last-child(-n + 2) {
+    border-bottom: 0;
+  }
+
   .channel-summary-grid {
     grid-template-columns: repeat(2, minmax(0, 1fr));
   }
@@ -2784,6 +2872,24 @@ td:nth-child(2) span {
 
   .metric-card {
     min-height: 132px;
+  }
+
+  .diagnostics-grid {
+    grid-template-columns: 1fr;
+  }
+
+  .diagnostic-cell,
+  .diagnostic-cell:nth-child(2n),
+  .diagnostic-cell:nth-child(4n) {
+    border-right: 0;
+  }
+
+  .diagnostic-cell:nth-last-child(-n + 2) {
+    border-bottom: 1px solid var(--line);
+  }
+
+  .diagnostic-cell:last-child {
+    border-bottom: 0;
   }
 
   .panel {

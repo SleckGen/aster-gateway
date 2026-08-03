@@ -2,7 +2,7 @@
 
 Aster Gateway 是一个由个人持续维护、独立实现的 AI 模型接口网关，用于通过统一的运维入口管理经过授权的模型服务商，并逐步提供兼容 OpenAI 接口格式的调用能力。
 
-目前已完成 Go 服务和 React/TypeScript 管理后台，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；模型调用同时具备输出额度预留、累计用量结算、失败释放、入口速率与并发保护，以及可查询的持久化安全审计轨迹。管理后台支持管理员登录、标签页级会话恢复、运行概览，以及渠道创建、筛选、启停、路由调整、凭据轮换和 OpenAI 模型发现。
+目前已完成 Go 服务和 React/TypeScript 管理后台，以及集中配置、结构化日志、SQLite 持久化、管理员认证、角色权限控制、下游 API 令牌、上游服务商渠道加密存储、OpenAI 官方模型发现、非流式与 SSE 流式 Chat Completions、Responses API 转发，以及 OpenAI、Anthropic Messages 与 Gemini GenerateContent 的多渠道路由。路由支持同协议优先级、权重、提交前故障转移和进程内熔断；模型调用同时具备输出额度预留、累计用量结算、失败释放、入口速率与并发保护，以及可查询的持久化安全审计轨迹。服务提供 Prometheus 指标、W3C 链路上下文、存活与就绪探测和管理员运行诊断；管理后台支持管理员登录、标签页级会话恢复、运行概览，以及渠道创建、筛选、启停、路由调整、凭据轮换和 OpenAI 模型发现。
 
 ## 项目结构
 
@@ -16,6 +16,7 @@ internal/config/  环境配置加载与校验
 internal/credential/ 上游凭据认证加密
 internal/logging/ JSON 结构化日志
 internal/modelapi/ 供应商无关的模型请求规范化
+internal/observability/ 指标注册表与 W3C 链路传播
 internal/routing/ 多渠道选择、故障转移与熔断
 internal/httpx/   HTTP JSON 响应工具
 internal/identity/ 用户、密码、JWT 与认证服务
@@ -46,6 +47,7 @@ go run ./cmd/server
 ```bash
 curl http://127.0.0.1:8080/healthz
 curl http://127.0.0.1:8080/readyz
+curl http://127.0.0.1:8080/metrics
 ```
 
 当前支持的环境变量：
@@ -142,10 +144,17 @@ docker run --rm -p 8080:8080 \
 | `PUT` | `/api/v1/admin/channels/{id}/credential` | `admin` | 轮换渠道加密凭据 |
 | `PUT` | `/api/v1/admin/channels/{id}/routing` | `admin` | 原子更新渠道优先级和权重 |
 | `GET` | `/api/v1/admin/channels/{id}/models` | `admin` | 实时发现启用渠道可访问的 OpenAI 模型 |
+| `GET` | `/api/v1/admin/diagnostics` | `admin` | 读取进程、HTTP、Go 运行时和数据库连接池诊断快照 |
 
 受保护接口使用 `Authorization: Bearer <access_token>`。访问令牌是短期 JWT；服务会在每次请求中重新确认数据库用户仍处于启用状态。
 
-每个请求都会获得服务端生成的 `X-Request-ID`。登录、管理端写操作和公共模型调用会形成只追加审计事件，记录可信主体、固定动作、结果、资源 ID、直接连接来源和状态码；不会记录密码、JWT、API Key、Authorization、查询参数、提示词、工具参数或模型输出。审计查询默认返回 50 条、最多 200 条。审计追加发生在请求处理结束后；数据库写入失败会记录脱敏错误，但不能回滚已经提交的 HTTP 响应。
+每个请求都会获得服务端生成的 `X-Request-ID` 和符合 W3C Trace Context 的 `traceparent`。合法入站链路会继续使用原 trace ID，并为当前服务和每次上游调用创建独立 span ID；请求号与链路号会进入访问日志，但不会作为指标标签。登录、管理端写操作和公共模型调用会形成只追加审计事件，记录可信主体、固定动作、结果、资源 ID、直接连接来源和状态码；不会记录密码、JWT、API Key、Authorization、查询参数、提示词、工具参数或模型输出。审计查询默认返回 50 条、最多 200 条。审计追加发生在请求处理结束后；数据库写入失败会记录脱敏错误，但不能回滚已经提交的 HTTP 响应。
+
+## 运行观测
+
+`GET /healthz` 只表示进程存活；`GET /readyz` 会探测数据库，依赖不可用时返回稳定的 `503 service_not_ready`。`GET /metrics` 输出 Prometheus 0.0.4 文本，包含固定路由模板的 HTTP 请求量与耗时、上游服务商结果与耗时、数据库就绪探测、在途请求数、构建信息和 Go 运行时容量。该端点不包含用户、令牌、渠道、模型、IP、请求号或原始路径，但默认与业务接口监听同一地址，生产部署时仍应由入口网络策略限制抓取来源。
+
+管理员诊断接口返回服务启动时间、累计 HTTP 摘要、Go 堆内存和协程数，以及数据库 Ping 延迟和连接池状态。管理后台的“运行诊断”区域会展示这些数据。诊断接口不会返回 DSN、环境变量、凭据或业务实体；当前链路能力只负责上下文传播与日志关联，不包含外部追踪存储或采样导出器。
 
 下游 API 令牌格式为 `ag_<public-id>_<secret>`。完整令牌只在创建成功时返回一次，数据库只保存 secret 摘要；列表接口返回公开前缀、状态、过期时间、使用时间以及输出额度的上限、已用、预留和剩余计数。创建令牌时可通过 `output_token_limit` 设置全生命周期额度，省略或传 `null` 表示无限。请在创建后立即把完整令牌保存到安全的密钥管理系统。
 
@@ -286,9 +295,9 @@ npm install
 npm run dev
 ```
 
-开发环境中，Vite 会将 `/healthz` 和 `/readyz` 请求代理到本地 Go 服务。
+开发环境中，Vite 会将 `/healthz`、`/readyz` 和 `/metrics` 请求代理到本地 Go 服务。
 
-前端还会代理 `/api` 管理接口。先启动后端并配置首位管理员，再访问 `http://127.0.0.1:5173`。登录成功后，运行概览会并发读取健康状态、用户、API 令牌、渠道、最近 20 条已结算用量和最近 12 条审计事件。渠道管理页面可以创建 OpenAI、Anthropic 和 Gemini 渠道，切换启停状态，原子修改优先级与权重，并安全轮换只写凭据；模型发现只对已启用的 OpenAI 渠道开放。
+前端还会代理 `/api` 管理接口。先启动后端并配置首位管理员，再访问 `http://127.0.0.1:5173`。登录成功后，运行概览会并发读取健康状态、运行诊断、用户、API 令牌、渠道、最近 20 条已结算用量和最近 12 条审计事件。渠道管理页面可以创建 OpenAI、Anthropic 和 Gemini 渠道，切换启停状态，原子修改优先级与权重，并安全轮换只写凭据；模型发现只对已启用的 OpenAI 渠道开放。
 
 渠道停用后不会进入路由候选，但实体仍会保留，以便历史用量和审计事件继续关联。管理后台不提供凭据读取或渠道删除功能。
 
@@ -316,6 +325,9 @@ make check
 - Go HTTP 服务及优雅关闭。
 - `GET /healthz` 健康检查接口。
 - `GET /readyz` 数据库就绪检查接口。
+- Prometheus 低基数 HTTP、上游、就绪和 Go 运行时指标。
+- W3C `traceparent` 入站延续、响应返回、上游子跨度传播和日志关联。
+- 管理员运行诊断接口及管理后台响应式诊断面板。
 - 启动前集中配置解析与完整校验。
 - 基于 `log/slog` 的 JSON 日志和 HTTP 访问日志。
 - 统一、可脱敏的 API 错误响应。

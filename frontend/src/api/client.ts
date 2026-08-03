@@ -6,6 +6,7 @@ import type {
   CreatedApiToken,
   CreateUserInput,
   DashboardSnapshot,
+  Diagnostics,
   EntityResponse,
   Health,
   LoginResponse,
@@ -305,10 +306,15 @@ async function readiness(signal: AbortSignal): Promise<boolean> {
   }
 }
 
+export function getDiagnostics(token: string, signal?: AbortSignal): Promise<Diagnostics> {
+  return requestJSON<Diagnostics>('/api/v1/admin/diagnostics', { token, signal })
+}
+
 export async function loadDashboard(token: string, signal: AbortSignal): Promise<DashboardSnapshot> {
-  const [health, ready, users, apiTokens, channels, usage, auditEvents] = await Promise.all([
+  const [health, ready, diagnostics, users, apiTokens, channels, usage, auditEvents] = await Promise.all([
     requestJSON<Health>('/healthz', { signal }),
     readiness(signal),
+    getDiagnostics(token, signal),
     listUsers(token, signal),
     listApiTokens(token, '', signal),
     requestJSON<EntityResponse<ProviderChannel>>('/api/v1/admin/channels', { token, signal }),
@@ -318,6 +324,7 @@ export async function loadDashboard(token: string, signal: AbortSignal): Promise
   return {
     health,
     ready,
+    diagnostics,
     users,
     apiTokens,
     channels: channels.data,

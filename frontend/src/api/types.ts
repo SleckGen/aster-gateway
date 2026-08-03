@@ -36,6 +36,37 @@ export type Readiness = {
   status: string
 }
 
+export type Diagnostics = {
+  status: 'ok' | 'degraded'
+  service: {
+    name: string
+    version: string
+    started_at: string
+    uptime_seconds: number
+  }
+  runtime: {
+    go_version: string
+    goroutines: number
+    heap_alloc_bytes: number
+    heap_sys_bytes: number
+    gc_cycles: number
+  }
+  http: {
+    requests_total: number
+    errors_total: number
+    in_flight: number
+  }
+  database: {
+    status: 'ok' | 'unavailable'
+    ping_latency_ms: number
+    open_connections: number
+    in_use_connections: number
+    idle_connections: number
+    wait_count: number
+    wait_duration_ms: number
+  }
+}
+
 export type ApiToken = {
   id: string
   user_id: string
@@ -136,6 +167,7 @@ export type AuditEvent = {
 export type DashboardSnapshot = {
   health: Health
   ready: boolean
+  diagnostics: Diagnostics
   users: User[]
   apiTokens: ApiToken[]
   channels: ProviderChannel[]

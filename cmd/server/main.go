@@ -20,6 +20,7 @@ import (
 	"aster-gateway/internal/credential"
 	"aster-gateway/internal/identity"
 	"aster-gateway/internal/logging"
+	"aster-gateway/internal/observability"
 	"aster-gateway/internal/provider"
 	"aster-gateway/internal/routing"
 	"aster-gateway/internal/storage/sqlstore"
@@ -67,6 +68,7 @@ type modelRoutingDependencies struct {
 func newModelRoutingDependencies(
 	cfg config.Config,
 	channels routing.ChannelResolver,
+	metrics *observability.Metrics,
 ) (modelRoutingDependencies, error) {
 	// 1. 每个协议使用固定公开 User-Agent，且不包含渠道名称或凭据。
 	userAgent := "aster-gateway/" + cfg.App.Version
@@ -74,11 +76,15 @@ func newModelRoutingDependencies(
 	// 2. OpenAI 客户端分别持有普通和流式传输，并继续服务管理模型发现。
 	openAIClient, err := openaiupstream.NewClientWithOptions(
 		openaiupstream.ClientOptions{
-			HTTPClient: openaiupstream.NewHTTPClient(
-				cfg.Upstream.RequestTimeout,
+			HTTPClient: observability.WrapHTTPClient(
+				openaiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+				"openai",
+				metrics,
 			),
-			StreamHTTPClient: openaiupstream.NewStreamingHTTPClient(
-				cfg.Upstream.RequestTimeout,
+			StreamHTTPClient: observability.WrapHTTPClient(
+				openaiupstream.NewStreamingHTTPClient(cfg.Upstream.RequestTimeout),
+				"openai",
+				metrics,
 			),
 			UserAgent:         userAgent,
 			StreamOpenTimeout: cfg.Upstream.RequestTimeout,
@@ -95,7 +101,11 @@ func newModelRoutingDependencies(
 
 	// 3. Anthropic 普通与流式客户端独立持有传输时限，避免长流继承总请求超时。
 	anthropicClient, err := anthropicupstream.NewClient(
-		anthropicupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+		observability.WrapHTTPClient(
+			anthropicupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+			"anthropic",
+			metrics,
+		),
 		userAgent,
 	)
 	if err != nil {
@@ -106,8 +116,10 @@ func newModelRoutingDependencies(
 	}
 	anthropicStreamingClient, err := anthropicupstream.NewStreamingClientWithOptions(
 		anthropicupstream.StreamingClientOptions{
-			HTTPClient: anthropicupstream.NewStreamingHTTPClient(
-				cfg.Upstream.RequestTimeout,
+			HTTPClient: observability.WrapHTTPClient(
+				anthropicupstream.NewStreamingHTTPClient(cfg.Upstream.RequestTimeout),
+				"anthropic",
+				metrics,
 			),
 			UserAgent:   userAgent,
 			OpenTimeout: cfg.Upstream.RequestTimeout,
@@ -124,7 +136,11 @@ func newModelRoutingDependencies(
 
 	// 4. Gemini 使用与 Anthropic 相同的生命周期边界，但保留独立认证和转换实现。
 	geminiClient, err := geminiupstream.NewClient(
-		geminiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+		observability.WrapHTTPClient(
+			geminiupstream.NewHTTPClient(cfg.Upstream.RequestTimeout),
+			"gemini",
+			metrics,
+		),
 		userAgent,
 	)
 	if err != nil {
@@ -135,8 +151,10 @@ func newModelRoutingDependencies(
 	}
 	geminiStreamingClient, err := geminiupstream.NewStreamingClientWithOptions(
 		geminiupstream.StreamingClientOptions{
-			HTTPClient: geminiupstream.NewStreamingHTTPClient(
-				cfg.Upstream.RequestTimeout,
+			HTTPClient: observability.WrapHTTPClient(
+				geminiupstream.NewStreamingHTTPClient(cfg.Upstream.RequestTimeout),
+				"gemini",
+				metrics,
 			),
 			UserAgent:   userAgent,
 			OpenTimeout: cfg.Upstream.RequestTimeout,
@@ -230,7 +248,14 @@ func newModelRoutingDependencies(
 
 // run 按依赖顺序组装数据库、身份、令牌、渠道和 HTTP 服务，并执行优雅关闭。
 func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
-	// 1. 创建数据库连接池并验证连通性。
+	// 1. 固定本次进程启动时间，并创建全局共享的指标注册表。
+	startedAt := time.Now().UTC()
+	metrics := observability.NewMetrics(observability.Info{
+		Service: cfg.App.Name,
+		Version: cfg.App.Version,
+	}, startedAt)
+
+	// 2. 创建数据库连接池并验证连通性。
 	store, err := sqlstore.Open(ctx, sqlstore.Options{
 		Driver:       cfg.Database.Driver,
 		DSN:          cfg.Database.DSN,
@@ -248,13 +273,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	}()
 	logger.Info("database connected", "driver", cfg.Database.Driver)
 
-	// 2. 在监听端口前完成全部数据库迁移。
+	// 3. 在监听端口前完成全部数据库迁移。
 	if err := store.Migrate(ctx); err != nil {
 		return fmt.Errorf("migrate persistence: %w", err)
 	}
 	logger.Info("database migrations complete")
 
-	// 3. 创建密码和后台 JWT 安全组件。
+	// 4. 创建密码和后台 JWT 安全组件。
 	passwords, err := identity.NewPasswords(cfg.Auth.BcryptCost)
 	if err != nil {
 		return fmt.Errorf("initialize password security: %w", err)
@@ -268,12 +293,12 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize token security: %w", err)
 	}
-	// 4. 注入仓储、密码和 JWT 组件，创建身份服务。
+	// 5. 注入仓储、密码和 JWT 组件，创建身份服务。
 	identityService, err := identity.NewService(store, passwords, tokens)
 	if err != nil {
 		return fmt.Errorf("initialize identity service: %w", err)
 	}
-	// 5. 只有成对配置了引导凭据时才尝试幂等创建首位管理员。
+	// 6. 只有成对配置了引导凭据时才尝试幂等创建首位管理员。
 	if cfg.Auth.BootstrapAdminEmail != "" {
 		admin, created, err := identityService.BootstrapAdmin(
 			ctx,
@@ -288,12 +313,12 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 			logger.Info("administrator bootstrapped", "user_id", admin.ID, "email", admin.Email)
 		}
 	}
-	// 6. 创建供后续模型接口验证下游调用者的 API 令牌服务。
+	// 7. 创建供后续模型接口验证下游调用者的 API 令牌服务。
 	apiTokenService, err := apitoken.NewService(store, apitoken.Options{})
 	if err != nil {
 		return fmt.Errorf("initialize API token service: %w", err)
 	}
-	// 7. 创建持久化审计服务和进程内入口流量保护。
+	// 8. 创建持久化审计服务和进程内入口流量保护。
 	auditService, err := audit.NewService(store, audit.Options{})
 	if err != nil {
 		return fmt.Errorf("initialize audit service: %w", err)
@@ -311,14 +336,14 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize abuse controls: %w", err)
 	}
-	// 8. 创建与数据库共享事务仓储的用量预留和结算服务。
+	// 9. 创建与数据库共享事务仓储的用量预留和结算服务。
 	usageService, err := usage.NewService(store, usage.Options{
 		ReservationTTL: cfg.Usage.ReservationTTL,
 	})
 	if err != nil {
 		return fmt.Errorf("initialize usage accounting service: %w", err)
 	}
-	// 9. 创建上游凭据加密器和服务商渠道领域服务。
+	// 10. 创建上游凭据加密器和服务商渠道领域服务。
 	credentialCipher, err := credential.New(cfg.Security.ProviderCredentialKey, nil)
 	if err != nil {
 		return fmt.Errorf("initialize provider credential security: %w", err)
@@ -327,17 +352,18 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 	if err != nil {
 		return fmt.Errorf("initialize provider channel service: %w", err)
 	}
-	// 10. 构造三协议客户端及共享的多渠道路由、熔断和故障转移服务。
-	modelRouting, err := newModelRoutingDependencies(cfg, providerChannelService)
+	// 11. 构造三协议客户端及共享的多渠道路由、熔断和故障转移服务。
+	modelRouting, err := newModelRoutingDependencies(cfg, providerChannelService, metrics)
 	if err != nil {
 		return err
 	}
 
-	// 11. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
+	// 12. 组装 HTTP 路由依赖，再通过统一构造器应用服务器生命周期超时。
 	handler := app.NewHandler(app.Dependencies{
 		Info:             app.Info{Service: cfg.App.Name, Version: cfg.App.Version},
 		Logger:           logger,
 		Readiness:        store,
+		Metrics:          metrics,
 		Identity:         identityService,
 		APITokens:        apiTokenService,
 		Usage:            usageService,
@@ -352,13 +378,13 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 
 	// serveErr 缓冲监听协程的唯一终止结果，避免关闭流程阻塞协程。
 	serveErr := make(chan error, 1)
-	// 12. 在独立协程中启动阻塞的 HTTP 监听。
+	// 13. 在独立协程中启动阻塞的 HTTP 监听。
 	go func() {
 		logger.Info("http server listening", "address", cfg.HTTP.Addr, "environment", cfg.App.Env, "version", cfg.App.Version)
 		serveErr <- server.ListenAndServe()
 	}()
 
-	// 13. 等待监听失败、服务器关闭或操作系统终止信号。
+	// 14. 等待监听失败、服务器关闭或操作系统终止信号。
 	select {
 	case err := <-serveErr:
 		if errors.Is(err, http.ErrServerClosed) {
@@ -369,7 +395,7 @@ func run(ctx context.Context, cfg config.Config, logger *slog.Logger) error {
 		logger.Info("shutdown requested")
 	}
 
-	// 14. 优先优雅关闭；超时后强制断开连接并等待监听协程退出。
+	// 15. 优先优雅关闭；超时后强制断开连接并等待监听协程退出。
 	if err := shutdownHTTPServer(server, serveErr, cfg.HTTP.ShutdownTimeout); err != nil {
 		return err
 	}

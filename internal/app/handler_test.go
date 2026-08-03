@@ -5,11 +5,15 @@ import (
 	"context"
 	"encoding/json"
 	"errors"
+	"io"
 	"log/slog"
 	"net/http"
 	"net/http/httptest"
 	"strings"
 	"testing"
+	"time"
+
+	"aster-gateway/internal/observability"
 )
 
 // readinessStub 为运行状态测试提供可控的依赖探测结果。
@@ -42,6 +46,7 @@ func TestHealthz(t *testing.T) {
 	handler := newTestHandler(readinessStub{}, &logs)
 	recorder := httptest.NewRecorder()
 	request := httptest.NewRequest(http.MethodGet, "/healthz", nil)
+	request.Header.Set("traceparent", "00-0123456789abcdef0123456789abcdef-0123456789abcdef-01")
 
 	// Act：执行请求。
 	handler.ServeHTTP(recorder, request)
@@ -53,6 +58,12 @@ func TestHealthz(t *testing.T) {
 	if contentType := recorder.Header().Get("Content-Type"); contentType != "application/json; charset=utf-8" {
 		t.Fatalf("Content-Type = %q, want application/json; charset=utf-8", contentType)
 	}
+	if requestID := recorder.Header().Get("X-Request-ID"); len(requestID) != 32 {
+		t.Fatalf("X-Request-ID = %q, want 32 hexadecimal characters", requestID)
+	}
+	if traceparent := recorder.Header().Get("traceparent"); !strings.HasPrefix(traceparent, "00-0123456789abcdef0123456789abcdef-") || len(traceparent) != 55 {
+		t.Fatalf("traceparent = %q", traceparent)
+	}
 	var payload healthResponse
 	if err := json.NewDecoder(recorder.Body).Decode(&payload); err != nil {
 		t.Fatalf("decode response: %v", err)
@@ -60,10 +71,53 @@ func TestHealthz(t *testing.T) {
 	if payload.Status != "ok" || payload.Service != "aster-gateway" || payload.Version != "test" {
 		t.Fatalf("unexpected response: %+v", payload)
 	}
-	for _, field := range []string{`"method":"GET"`, `"path":"/healthz"`, `"status":200`, `"bytes":`} {
+	for _, field := range []string{`"method":"GET"`, `"path":"/healthz"`, `"status":200`, `"bytes":`, `"request_id":`, `"trace_id":"0123456789abcdef0123456789abcdef"`, `"span_id":`} {
 		if !strings.Contains(logs.String(), field) {
 			t.Errorf("access log %q does not contain %s", logs.String(), field)
 		}
+	}
+}
+
+// TestMetricsEndpoint 验证监控端点格式、方法约束和低基数路由统计。
+func TestMetricsEndpoint(t *testing.T) {
+	// Arrange：注入固定指标注册表并先产生一个健康请求。
+	metrics := observability.NewMetrics(
+		observability.Info{Service: "aster-gateway", Version: "test"},
+		time.Unix(1_700_000_000, 0),
+	)
+	logger := slog.New(slog.NewTextHandler(io.Discard, nil))
+	handler := NewHandler(Dependencies{
+		Info:      Info{Service: "aster-gateway", Version: "test"},
+		Logger:    logger,
+		Readiness: readinessStub{},
+		Metrics:   metrics,
+	})
+	handler.ServeHTTP(httptest.NewRecorder(), httptest.NewRequest(http.MethodGet, "/healthz?secret=value", nil))
+
+	// Act：抓取指标文本。
+	recorder := httptest.NewRecorder()
+	handler.ServeHTTP(recorder, httptest.NewRequest(http.MethodGet, "/metrics", nil))
+
+	// Assert：端点可直接抓取、禁止缓存，且查询参数不进入标签。
+	if recorder.Code != http.StatusOK {
+		t.Fatalf("status = %d, want %d", recorder.Code, http.StatusOK)
+	}
+	if got := recorder.Header().Get("Content-Type"); got != "text/plain; version=0.0.4; charset=utf-8" {
+		t.Fatalf("Content-Type = %q", got)
+	}
+	if got := recorder.Header().Get("Cache-Control"); got != "no-store" {
+		t.Fatalf("Cache-Control = %q", got)
+	}
+	body := recorder.Body.String()
+	if !strings.Contains(body, `aster_gateway_http_requests_total{method="GET",route="/healthz",status="200"} 1`) || strings.Contains(body, "secret") {
+		t.Fatalf("unexpected metrics body:\n%s", body)
+	}
+
+	// 非 GET 请求必须沿用统一 405 契约。
+	methodRecorder := httptest.NewRecorder()
+	handler.ServeHTTP(methodRecorder, httptest.NewRequest(http.MethodPost, "/metrics", nil))
+	if methodRecorder.Code != http.StatusMethodNotAllowed || methodRecorder.Header().Get("Allow") != http.MethodGet {
+		t.Fatalf("POST response = %d, Allow = %q", methodRecorder.Code, methodRecorder.Header().Get("Allow"))
 	}
 }
 

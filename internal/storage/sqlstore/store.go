@@ -57,6 +57,15 @@ func (s *Store) Ping(ctx context.Context) error {
 	return nil
 }
 
+// Stats 返回数据库连接池的瞬时容量与等待统计。
+func (s *Store) Stats() sql.DBStats {
+	// nil 仓储返回零值快照，避免诊断降级路径触发 panic。
+	if s == nil || s.db == nil {
+		return sql.DBStats{}
+	}
+	return s.db.Stats()
+}
+
 // Close 关闭连接池并等待正在使用的连接归还。
 func (s *Store) Close() error {
 	// 直接返回 database/sql 的关闭结果供启动层记录。

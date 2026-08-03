@@ -12,6 +12,7 @@ import (
 
 	"aster-gateway/internal/apierror"
 	"aster-gateway/internal/httpx"
+	"aster-gateway/internal/observability"
 )
 
 // requestMetadataKey 是请求上下文中审计元数据的私有键类型。
@@ -33,7 +34,7 @@ type requestMetadata struct {
 	subjectID string
 }
 
-// withRequestMetadata 为每个请求生成关联 ID、解析来源地址并设置响应头。
+// withRequestMetadata 为每个请求生成关联 ID、链路跨度、来源地址并设置响应头。
 func withRequestMetadata(logger *slog.Logger, next http.Handler) http.Handler {
 	// 返回闭包以确保所有路由包括 404 都获得请求关联信息。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
@@ -44,13 +45,25 @@ func withRequestMetadata(logger *slog.Logger, next http.Handler) http.Handler {
 			httpx.WriteError(w, apierror.New(http.StatusInternalServerError, apierror.CodeInternal, "internal server error"))
 			return
 		}
+		// 2. 合法入站 traceparent 只继承 trace ID；当前服务始终生成新的 span ID。
+		traceContext, trace, err := observability.StartServerTrace(
+			r.Context(),
+			r.Header.Get("traceparent"),
+			rand.Reader,
+		)
+		if err != nil {
+			logger.Error("trace context generation failed", "error", err)
+			httpx.WriteError(w, apierror.New(http.StatusInternalServerError, apierror.CodeInternal, "internal server error"))
+			return
+		}
 		metadata := &requestMetadata{
 			requestID: requestID,
 			sourceIP:  sourceIP(r.RemoteAddr),
 		}
-		// 2. 响应头允许调用方把公开错误与审计事件关联，不接受客户端覆盖。
+		// 3. 两种响应标识分别服务于单请求审计和跨服务调用链，不接受客户端覆盖。
 		w.Header().Set("X-Request-ID", requestID)
-		ctx := context.WithValue(r.Context(), requestMetadataKey{}, metadata)
+		w.Header().Set("traceparent", trace.Traceparent())
+		ctx := context.WithValue(traceContext, requestMetadataKey{}, metadata)
 		next.ServeHTTP(w, r.WithContext(ctx))
 	})
 }

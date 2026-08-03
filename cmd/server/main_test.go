@@ -12,6 +12,7 @@ import (
 	"time"
 
 	"aster-gateway/internal/config"
+	"aster-gateway/internal/observability"
 	"aster-gateway/internal/provider"
 )
 
@@ -64,7 +65,8 @@ func TestNewModelRoutingDependenciesBuildsAllProtocols(t *testing.T) {
 	}
 
 	// 2. 构造生产使用的普通、流式客户端及路由依赖。
-	dependencies, err := newModelRoutingDependencies(cfg, modelRoutingResolverStub{})
+	metrics := observability.NewMetrics(observability.Info{Service: "aster-gateway", Version: "test"}, time.Now())
+	dependencies, err := newModelRoutingDependencies(cfg, modelRoutingResolverStub{}, metrics)
 
 	// 3. 管理模型发现客户端和公共路由服务都必须完整可用。
 	if err != nil {

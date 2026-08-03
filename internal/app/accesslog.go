@@ -4,9 +4,11 @@ import (
 	"errors"
 	"log/slog"
 	"net/http"
+	"strings"
 	"time"
 
 	"aster-gateway/internal/audit"
+	"aster-gateway/internal/observability"
 )
 
 // responseMetrics 包装 ResponseWriter 并收集访问日志所需的响应指标。
@@ -74,31 +76,116 @@ func accessLog(
 	next http.Handler,
 	writeTimeout time.Duration,
 	auditService *audit.Service,
+	metricRegistry *observability.Metrics,
 ) http.Handler {
 	// 返回闭包以复用日志器和下游路由树。
 	return http.HandlerFunc(func(w http.ResponseWriter, r *http.Request) {
 		// 1. 在调用业务处理器前记录开始时间并包装响应写入器。
 		started := time.Now()
+		metricRegistry.HTTPStarted()
 		metrics := &responseMetrics{
 			ResponseWriter: w,
 			writeTimeout:   writeTimeout,
 		}
+		completedNormally := false
+		defer func() {
+			// 2. 无显式状态的正常处理器按 200 记录；异常退出按 500 记录并继续向上层传播。
+			if metrics.status == 0 {
+				metrics.status = http.StatusInternalServerError
+				if completedNormally {
+					metrics.status = http.StatusOK
+				}
+			}
+			// 3. 完成低基数 HTTP 指标，并只记录路径而不记录查询参数或 Authorization 等敏感信息。
+			duration := time.Since(started)
+			metricRegistry.HTTPCompleted(r.Method, requestRoute(r.URL.Path), metrics.status, duration)
+			trace, _ := observability.FromContext(r.Context())
+			metadata := metadataFrom(r)
+			requestID := ""
+			if metadata != nil {
+				requestID = metadata.requestID
+			}
+			logger.Info("http request",
+				"method", r.Method,
+				"path", r.URL.Path,
+				"status", metrics.status,
+				"bytes", metrics.bytes,
+				"duration_ms", duration.Milliseconds(),
+				"request_id", requestID,
+				"trace_id", trace.TraceID(),
+				"span_id", trace.SpanID(),
+			)
+			// 4. 只对固定安全动作同步追加不包含正文和凭据的审计事件。
+			appendRequestAudit(logger, auditService, r, metrics.status)
+			// 5. 处理器返回前重新设置期限，保护 net/http 随后的缓冲区和 chunked 终止块刷新。
+			_ = metrics.refreshWriteDeadline()
+		}()
+
+		// 6. 延迟收尾确保下游 panic 也不会永久占用在途计数。
 		next.ServeHTTP(metrics, r)
-		// 2. 没有写入响应体和状态码的处理器按 200 记录。
-		if metrics.status == 0 {
-			metrics.status = http.StatusOK
-		}
-		// 3. 只记录路径而不记录查询参数或 Authorization 等敏感信息。
-		logger.Info("http request",
-			"method", r.Method,
-			"path", r.URL.Path,
-			"status", metrics.status,
-			"bytes", metrics.bytes,
-			"duration_ms", time.Since(started).Milliseconds(),
-		)
-		// 4. 只对固定安全动作同步追加不包含正文和凭据的审计事件。
-		appendRequestAudit(logger, auditService, r, metrics.status)
-		// 5. 处理器返回前重新设置期限，保护 net/http 随后的缓冲区和 chunked 终止块刷新。
-		_ = metrics.refreshWriteDeadline()
+		completedNormally = true
 	})
+}
+
+// requestRoute 把实际请求路径映射为固定模板，禁止用户输入进入指标标签。
+func requestRoute(path string) string {
+	// 1. 精确端点直接保留公开模板。
+	switch path {
+	case "/healthz", "/readyz", "/metrics",
+		"/api/v1/auth/login", "/api/v1/auth/me",
+		"/api/v1/admin/users", "/api/v1/admin/api-tokens",
+		"/api/v1/admin/usage", "/api/v1/admin/audit-events",
+		"/api/v1/admin/channels", "/api/v1/admin/diagnostics",
+		"/v1/chat/completions", "/v1/responses":
+		return path
+	}
+
+	// 2. 成员端点只识别固定资源层级和子资源，不保留真实实体 ID。
+	memberRoutes := []struct {
+		// prefix 是成员路径前缀。
+		prefix string
+		// suffixes 是该资源允许计入指标的固定子资源。
+		suffixes map[string]string
+	}{
+		{
+			prefix: "/api/v1/admin/users/",
+			suffixes: map[string]string{
+				"status": "/api/v1/admin/users/{id}/status",
+			},
+		},
+		{
+			prefix: "/api/v1/admin/api-tokens/",
+			suffixes: map[string]string{
+				"":      "/api/v1/admin/api-tokens/{id}",
+				"quota": "/api/v1/admin/api-tokens/{id}/quota",
+			},
+		},
+		{
+			prefix: "/api/v1/admin/channels/",
+			suffixes: map[string]string{
+				"status":     "/api/v1/admin/channels/{id}/status",
+				"credential": "/api/v1/admin/channels/{id}/credential",
+				"routing":    "/api/v1/admin/channels/{id}/routing",
+				"models":     "/api/v1/admin/channels/{id}/models",
+			},
+		},
+	}
+	for _, route := range memberRoutes {
+		if !strings.HasPrefix(path, route.prefix) {
+			continue
+		}
+		parts := strings.Split(strings.TrimPrefix(path, route.prefix), "/")
+		if len(parts) == 1 && parts[0] != "" {
+			if template, ok := route.suffixes[""]; ok {
+				return template
+			}
+		}
+		if len(parts) == 2 && parts[0] != "" {
+			if template, ok := route.suffixes[parts[1]]; ok {
+				return template
+			}
+		}
+	}
+	// 3. 未知或畸形路径统一折叠，避免标签基数失控。
+	return "unmatched"
 }

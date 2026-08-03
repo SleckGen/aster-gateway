@@ -38,6 +38,25 @@ function formatNumber(value: number): string {
   return numberFormatter.format(value)
 }
 
+function formatDuration(totalSeconds: number): string {
+  const seconds = Math.max(0, Math.floor(totalSeconds))
+  const days = Math.floor(seconds / 86_400)
+  const hours = Math.floor((seconds % 86_400) / 3_600)
+  const minutes = Math.floor((seconds % 3_600) / 60)
+  if (days > 0) return `${days} 天 ${hours} 小时`
+  if (hours > 0) return `${hours} 小时 ${minutes} 分钟`
+  if (minutes > 0) return `${minutes} 分钟`
+  return `${seconds} 秒`
+}
+
+function formatBytes(bytes: number): string {
+  const value = Math.max(0, bytes)
+  if (value < 1024) return `${formatNumber(value)} B`
+  if (value < 1024 ** 2) return `${(value / 1024).toFixed(1)} KiB`
+  if (value < 1024 ** 3) return `${(value / 1024 ** 2).toFixed(1)} MiB`
+  return `${(value / 1024 ** 3).toFixed(1)} GiB`
+}
+
 function formatDate(value: string): string {
   const date = new Date(value)
   return Number.isNaN(date.getTime()) ? '—' : dateFormatter.format(date)
@@ -153,6 +172,60 @@ export function DashboardPage({ snapshot, loading, error, onRetry }: DashboardPa
           <strong>{formatNumber(recentOutput)}</strong>
           <small>已结算输出令牌</small>
         </article>
+      </section>
+
+      <section className="panel diagnostics-panel" aria-labelledby="diagnostics-title">
+        <header className="panel__header">
+          <div>
+            <p className="eyebrow">RUNTIME DIAGNOSTICS</p>
+            <h2 id="diagnostics-title">运行诊断</h2>
+          </div>
+          <span className={`diagnostics-state diagnostics-state--${snapshot.diagnostics.status}`}>
+            {snapshot.diagnostics.status === 'ok' ? '运行正常' : '需要关注'}
+          </span>
+        </header>
+        <div className="diagnostics-grid">
+          <div className="diagnostic-cell">
+            <span>持续运行</span>
+            <strong>{formatDuration(snapshot.diagnostics.service.uptime_seconds)}</strong>
+            <small>启动于 {formatDate(snapshot.diagnostics.service.started_at)}</small>
+          </div>
+          <div className="diagnostic-cell">
+            <span>HTTP 请求</span>
+            <strong>{formatNumber(snapshot.diagnostics.http.requests_total)}</strong>
+            <small>{formatNumber(snapshot.diagnostics.http.errors_total)} 次错误</small>
+          </div>
+          <div className="diagnostic-cell">
+            <span>当前在途</span>
+            <strong>{formatNumber(snapshot.diagnostics.http.in_flight)}</strong>
+            <small>正在处理的请求</small>
+          </div>
+          <div className="diagnostic-cell">
+            <span>数据库探测</span>
+            <strong>{formatNumber(snapshot.diagnostics.database.ping_latency_ms)} ms</strong>
+            <small>{snapshot.diagnostics.database.status === 'ok' ? '连接可用' : '暂不可用'}</small>
+          </div>
+          <div className="diagnostic-cell">
+            <span>数据库连接</span>
+            <strong>{formatNumber(snapshot.diagnostics.database.open_connections)}</strong>
+            <small>{formatNumber(snapshot.diagnostics.database.in_use_connections)} 使用中 · {formatNumber(snapshot.diagnostics.database.idle_connections)} 空闲</small>
+          </div>
+          <div className="diagnostic-cell">
+            <span>等待连接</span>
+            <strong>{formatNumber(snapshot.diagnostics.database.wait_count)}</strong>
+            <small>累计 {formatNumber(snapshot.diagnostics.database.wait_duration_ms)} ms</small>
+          </div>
+          <div className="diagnostic-cell">
+            <span>Go 协程</span>
+            <strong>{formatNumber(snapshot.diagnostics.runtime.goroutines)}</strong>
+            <small>{snapshot.diagnostics.runtime.go_version}</small>
+          </div>
+          <div className="diagnostic-cell">
+            <span>活动堆内存</span>
+            <strong>{formatBytes(snapshot.diagnostics.runtime.heap_alloc_bytes)}</strong>
+            <small>{formatNumber(snapshot.diagnostics.runtime.gc_cycles)} 次 GC</small>
+          </div>
+        </div>
       </section>
 
       <section className="dashboard-grid">

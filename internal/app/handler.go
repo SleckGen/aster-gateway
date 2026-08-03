@@ -14,6 +14,7 @@ import (
 	"aster-gateway/internal/audit"
 	"aster-gateway/internal/httpx"
 	"aster-gateway/internal/identity"
+	"aster-gateway/internal/observability"
 	"aster-gateway/internal/provider"
 	"aster-gateway/internal/routing"
 	openaiupstream "aster-gateway/internal/upstream/openai"
@@ -42,6 +43,8 @@ type Dependencies struct {
 	Logger *slog.Logger
 	// Readiness 提供数据库等关键依赖的就绪状态。
 	Readiness Readiness
+	// Metrics 保存 HTTP、上游与依赖探测的进程内低基数指标。
+	Metrics *observability.Metrics
 	// Identity 提供后台登录、JWT 和用户管理能力。
 	Identity *identity.Service
 	// APITokens 提供下游 API 令牌管理能力。
@@ -85,8 +88,16 @@ func NewHandler(dependencies Dependencies) http.Handler {
 	if logger == nil {
 		logger = slog.New(slog.NewTextHandler(io.Discard, nil))
 	}
+	// 2. 未显式注入指标注册表时创建与当前构建身份匹配的安全默认实例。
+	metrics := dependencies.Metrics
+	if metrics == nil {
+		metrics = observability.NewMetrics(observability.Info{
+			Service: dependencies.Info.Service,
+			Version: dependencies.Info.Version,
+		}, time.Now().UTC())
+	}
 
-	// 2. 创建根路由器并注册不依赖业务身份的运行状态端点。
+	// 3. 创建根路由器并注册不依赖业务身份的运行状态端点。
 	mux := http.NewServeMux()
 	mux.HandleFunc("/healthz", method(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteJSON(w, http.StatusOK, healthResponse{
@@ -95,28 +106,43 @@ func NewHandler(dependencies Dependencies) http.Handler {
 			Version: dependencies.Info.Version,
 		})
 	}))
+	mux.HandleFunc("/metrics", method(http.MethodGet, func(w http.ResponseWriter, _ *http.Request) {
+		// Prometheus 文本端点禁止缓存，避免监控系统读到历史快照。
+		w.Header().Set("Content-Type", "text/plain; version=0.0.4; charset=utf-8")
+		w.Header().Set("Cache-Control", "no-store")
+		if err := metrics.WritePrometheus(w); err != nil {
+			// 写入失败通常表示客户端已经断开，只记录错误且不暴露内部细节。
+			logger.Error("metrics response failed", "error", err)
+		}
+	}))
 	mux.HandleFunc("/readyz", method(http.MethodGet, func(w http.ResponseWriter, r *http.Request) {
+		// started 记录数据库探测的完整等待时间。
+		started := time.Now()
 		// 就绪检查必须存在依赖探测器。
 		if dependencies.Readiness == nil {
+			metrics.ReadinessCompleted("database", false, time.Since(started))
 			logger.Error("readiness dependency is unavailable")
 			httpx.WriteError(w, apierror.New(http.StatusServiceUnavailable, apierror.CodeNotReady, "service not ready"))
 			return
 		}
 		// 数据库等关键依赖不可用时返回 503，并只在日志中保留底层原因。
 		if err := dependencies.Readiness.Ping(r.Context()); err != nil {
+			metrics.ReadinessCompleted("database", false, time.Since(started))
 			logger.Error("readiness check failed", "error", err)
 			httpx.WriteError(w, apierror.Wrap(err, http.StatusServiceUnavailable, apierror.CodeNotReady, "service not ready"))
 			return
 		}
+		metrics.ReadinessCompleted("database", true, time.Since(started))
 		httpx.WriteJSON(w, http.StatusOK, readinessResponse{Status: "ready"})
 	}))
-	// 3. 注册身份、API 令牌和服务商渠道管理路由。
+	// 4. 注册身份、API 令牌、服务商渠道与运行诊断管理路由。
 	registerIdentityRoutes(mux, logger, dependencies.Identity, dependencies.Abuse)
 	registerAPITokenRoutes(mux, logger, dependencies.Identity, dependencies.APITokens)
 	registerUsageRoutes(mux, logger, dependencies.Identity, dependencies.Usage)
 	registerProviderChannelRoutes(mux, logger, dependencies.Identity, dependencies.ProviderChannels, dependencies.OpenAI)
 	registerAuditRoutes(mux, logger, dependencies.Identity, dependencies.Audit)
-	// 4. 注册使用下游 API Token 的公共模型调用接口。
+	registerDiagnosticsRoutes(mux, logger, dependencies.Identity, dependencies.Readiness, metrics, dependencies.Info)
+	// 5. 注册使用下游 API Token 的公共模型调用接口。
 	registerChatCompletionRoutes(
 		mux,
 		logger,
@@ -135,16 +161,16 @@ func NewHandler(dependencies Dependencies) http.Handler {
 		dependencies.Abuse,
 		dependencies.WriteTimeout,
 	)
-	// 5. 最后注册兜底 404，确保管理接口错误契约统一。
+	// 6. 最后注册兜底 404，确保管理接口错误契约统一。
 	mux.HandleFunc("/", func(w http.ResponseWriter, _ *http.Request) {
 		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeRouteNotFound, "route not found"))
 	})
 
-	// 6. 先应用访问日志和惰性写入时限，再让模型请求准备层访问原始 net/http 连接能力。
+	// 7. 先应用访问日志和惰性写入时限，再让模型请求准备层访问原始 net/http 连接能力。
 	return withRequestMetadata(
 		logger,
 		prepareOpenAIModelRequest(
-			accessLog(logger, mux, dependencies.WriteTimeout, dependencies.Audit),
+			accessLog(logger, mux, dependencies.WriteTimeout, dependencies.Audit, metrics),
 		),
 	)
 }
