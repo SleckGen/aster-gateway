@@ -1,7 +1,10 @@
 import type {
   ApiToken,
   AuditEvent,
+  CreateApiTokenInput,
   CreateProviderChannelInput,
+  CreatedApiToken,
+  CreateUserInput,
   DashboardSnapshot,
   EntityResponse,
   Health,
@@ -128,6 +131,104 @@ export function currentUser(token: string, signal?: AbortSignal): Promise<User> 
   return requestJSON<{ user: User }>('/api/v1/auth/me', { token, signal }).then((response) => response.user)
 }
 
+export function listUsers(token: string, signal?: AbortSignal): Promise<User[]> {
+  return requestJSON<EntityResponse<User>>('/api/v1/admin/users', { token, signal })
+    .then((response) => response.data)
+}
+
+export function createUser(token: string, input: CreateUserInput): Promise<User> {
+  return requestJSON<{ user: User }>('/api/v1/admin/users', {
+    method: 'POST',
+    body: JSON.stringify(input),
+    token,
+  }).then((response) => response.user)
+}
+
+export function setUserStatus(token: string, userID: string, status: User['status']): Promise<User> {
+  return requestJSON<{ user: User }>(`/api/v1/admin/users/${encodeURIComponent(userID)}/status`, {
+    method: 'PATCH',
+    body: JSON.stringify({ status }),
+    token,
+  }).then((response) => response.user)
+}
+
+export function listApiTokens(token: string, userID = '', signal?: AbortSignal): Promise<ApiToken[]> {
+  const query = new URLSearchParams()
+  if (userID) {
+    query.set('user_id', userID)
+  }
+  const suffix = query.size > 0 ? `?${query.toString()}` : ''
+  return requestJSON<EntityResponse<ApiToken>>(`/api/v1/admin/api-tokens${suffix}`, { token, signal })
+    .then((response) => response.data)
+}
+
+export function createApiToken(token: string, input: CreateApiTokenInput): Promise<CreatedApiToken> {
+  return requestJSON<CreatedApiToken>('/api/v1/admin/api-tokens', {
+    method: 'POST',
+    body: JSON.stringify(input),
+    token,
+  })
+}
+
+export function revokeApiToken(token: string, apiTokenID: string): Promise<void> {
+  return requestVoid(`/api/v1/admin/api-tokens/${encodeURIComponent(apiTokenID)}`, {
+    method: 'DELETE',
+    token,
+  })
+}
+
+export function updateApiTokenQuota(
+  token: string,
+  apiTokenID: string,
+  outputTokenLimit: number | null,
+): Promise<ApiToken> {
+  return requestJSON<ApiToken>(`/api/v1/admin/api-tokens/${encodeURIComponent(apiTokenID)}/quota`, {
+    method: 'PUT',
+    body: JSON.stringify({ output_token_limit: outputTokenLimit }),
+    token,
+  })
+}
+
+export type UsageQuery = {
+  userID?: string
+  apiTokenID?: string
+  limit?: number
+}
+
+export function listUsage(token: string, options: UsageQuery = {}, signal?: AbortSignal): Promise<UsageRecord[]> {
+  const query = new URLSearchParams()
+  if (options.userID) query.set('user_id', options.userID)
+  if (options.apiTokenID) query.set('api_token_id', options.apiTokenID)
+  if (options.limit) query.set('limit', String(options.limit))
+  const suffix = query.size > 0 ? `?${query.toString()}` : ''
+  return requestJSON<EntityResponse<UsageRecord>>(`/api/v1/admin/usage${suffix}`, { token, signal })
+    .then((response) => response.data)
+}
+
+export type AuditEventQuery = {
+  action?: string
+  outcome?: string
+  actorUserID?: string
+  apiTokenID?: string
+  limit?: number
+}
+
+export function listAuditEvents(
+  token: string,
+  options: AuditEventQuery = {},
+  signal?: AbortSignal,
+): Promise<AuditEvent[]> {
+  const query = new URLSearchParams()
+  if (options.action) query.set('action', options.action)
+  if (options.outcome) query.set('outcome', options.outcome)
+  if (options.actorUserID) query.set('actor_user_id', options.actorUserID)
+  if (options.apiTokenID) query.set('api_token_id', options.apiTokenID)
+  if (options.limit) query.set('limit', String(options.limit))
+  const suffix = query.size > 0 ? `?${query.toString()}` : ''
+  return requestJSON<EntityResponse<AuditEvent>>(`/api/v1/admin/audit-events${suffix}`, { token, signal })
+    .then((response) => response.data)
+}
+
 export function listProviderChannels(token: string, signal?: AbortSignal): Promise<ProviderChannel[]> {
   return requestJSON<EntityResponse<ProviderChannel>>('/api/v1/admin/channels', { token, signal })
     .then((response) => response.data)
@@ -208,20 +309,20 @@ export async function loadDashboard(token: string, signal: AbortSignal): Promise
   const [health, ready, users, apiTokens, channels, usage, auditEvents] = await Promise.all([
     requestJSON<Health>('/healthz', { signal }),
     readiness(signal),
-    requestJSON<EntityResponse<User>>('/api/v1/admin/users', { token, signal }),
-    requestJSON<EntityResponse<ApiToken>>('/api/v1/admin/api-tokens', { token, signal }),
+    listUsers(token, signal),
+    listApiTokens(token, '', signal),
     requestJSON<EntityResponse<ProviderChannel>>('/api/v1/admin/channels', { token, signal }),
-    requestJSON<EntityResponse<UsageRecord>>('/api/v1/admin/usage?limit=20', { token, signal }),
-    requestJSON<EntityResponse<AuditEvent>>('/api/v1/admin/audit-events?limit=12', { token, signal }),
+    listUsage(token, { limit: 20 }, signal),
+    listAuditEvents(token, { limit: 12 }, signal),
   ])
   return {
     health,
     ready,
-    users: users.data,
-    apiTokens: apiTokens.data,
+    users,
+    apiTokens,
     channels: channels.data,
-    usage: usage.data,
-    auditEvents: auditEvents.data,
+    usage,
+    auditEvents,
     fetchedAt: new Date(),
   }
 }

@@ -4,7 +4,9 @@ import (
 	"context"
 	"fmt"
 	"testing"
+	"time"
 
+	"aster-gateway/internal/audit"
 	"aster-gateway/internal/provider"
 )
 
@@ -34,13 +36,13 @@ func TestOpenPingAndMigrateAreIdempotent(t *testing.T) {
 		t.Fatalf("second Migrate() error = %v", err)
 	}
 
-	// Assert：迁移版本只记录八条且业务表可用。
+	// Assert：迁移版本只记录九条且业务表可用。
 	var count int
 	if err := store.db.QueryRowContext(ctx, "SELECT COUNT(*) FROM schema_migrations").Scan(&count); err != nil {
 		t.Fatalf("count migrations: %v", err)
 	}
-	if count != 8 {
-		t.Fatalf("migration count = %d, want 8", count)
+	if count != 9 {
+		t.Fatalf("migration count = %d, want 9", count)
 	}
 	if _, err := store.db.ExecContext(ctx, "INSERT INTO system_metadata(key, value) VALUES (?, ?)", "schema", "ready"); err != nil {
 		t.Fatalf("use system_metadata: %v", err)
@@ -52,6 +54,60 @@ func TestOpenPingAndMigrateAreIdempotent(t *testing.T) {
 		WHERE type = 'index' AND name = 'provider_channels_active_routing_idx'
 	`).Scan(&indexCount); err != nil || indexCount != 1 {
 		t.Fatalf("routing index count = %d, %v", indexCount, err)
+	}
+}
+
+// TestMigrateAuditUserStatusActionFromVersionEight 验证扩展审计动作时保留历史事件和索引能力。
+func TestMigrateAuditUserStatusActionFromVersionEight(t *testing.T) {
+	// Arrange：创建只应用到审计初版的数据库并写入一条既有用户创建事件。
+	ctx := context.Background()
+	store, err := Open(ctx, Options{
+		Driver:       "sqlite",
+		DSN:          fmt.Sprintf("file:%s-audit-v8?mode=memory&cache=shared", t.Name()),
+		MaxOpenConns: 1,
+		MaxIdleConns: 1,
+	})
+	if err != nil {
+		t.Fatalf("Open() error = %v", err)
+	}
+	t.Cleanup(func() { _ = store.Close() })
+	applyMigrationPrefix(t, store, 8)
+	createdAt := time.Date(2026, 8, 3, 8, 0, 0, 0, time.UTC)
+	existing := audit.Event{
+		ID: "00000000000000000000000000000001", RequestID: "request-v8",
+		ActorUserID: "admin-1", Action: audit.ActionUserCreate, Outcome: audit.OutcomeSuccess,
+		SubjectType: "user", SubjectID: "user-1", SourceIP: "192.0.2.1",
+		HTTPStatus: 201, CreatedAt: createdAt,
+	}
+	if err := store.AppendAuditEvent(ctx, existing); err != nil {
+		t.Fatalf("append version-eight event: %v", err)
+	}
+
+	// Act：执行新迁移并写入新增的用户状态动作。
+	if err := store.Migrate(ctx); err != nil {
+		t.Fatalf("Migrate() error = %v", err)
+	}
+	updated := audit.Event{
+		ID: "00000000000000000000000000000002", RequestID: "request-v9",
+		ActorUserID: "admin-1", Action: audit.ActionUserStatusUpdate, Outcome: audit.OutcomeSuccess,
+		SubjectType: "user", SubjectID: "user-1", SourceIP: "192.0.2.1",
+		HTTPStatus: 200, CreatedAt: createdAt.Add(time.Second),
+	}
+	if err := store.AppendAuditEvent(ctx, updated); err != nil {
+		t.Fatalf("append version-nine event: %v", err)
+	}
+
+	// Assert：历史事件完整保留，新增动作可以通过重建后的动作索引筛选。
+	all, err := store.ListAuditEvents(ctx, audit.ListOptions{Limit: 10})
+	if err != nil || len(all) != 2 || all[1].ID != existing.ID {
+		t.Fatalf("all audit events = %+v, %v", all, err)
+	}
+	filtered, err := store.ListAuditEvents(ctx, audit.ListOptions{
+		Action: audit.ActionUserStatusUpdate,
+		Limit:  10,
+	})
+	if err != nil || len(filtered) != 1 || filtered[0].ID != updated.ID {
+		t.Fatalf("filtered audit events = %+v, %v", filtered, err)
 	}
 }
 

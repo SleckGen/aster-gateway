@@ -16,6 +16,8 @@ const (
 	ActionLogin Action = "auth.login"
 	// ActionUserCreate 表示管理员创建后台用户。
 	ActionUserCreate Action = "user.create"
+	// ActionUserStatusUpdate 表示管理员更新后台用户启用状态。
+	ActionUserStatusUpdate Action = "user.status.update"
 	// ActionAPITokenCreate 表示管理员创建下游 API 令牌。
 	ActionAPITokenCreate Action = "api_token.create"
 	// ActionAPITokenRevoke 表示管理员撤销下游 API 令牌。
@@ -42,6 +44,7 @@ func (a Action) Valid() bool {
 	switch a {
 	case ActionLogin,
 		ActionUserCreate,
+		ActionUserStatusUpdate,
 		ActionAPITokenCreate,
 		ActionAPITokenRevoke,
 		ActionAPITokenQuotaUpdate,

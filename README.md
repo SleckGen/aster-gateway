@@ -129,6 +129,7 @@ docker run --rm -p 8080:8080 \
 | `GET` | `/api/v1/auth/me` | 已登录 | 读取当前用户 |
 | `GET` | `/api/v1/admin/users` | `admin` | 列出后台用户 |
 | `POST` | `/api/v1/admin/users` | `admin` | 创建 `admin` 或 `operator` |
+| `PATCH` | `/api/v1/admin/users/{id}/status` | `admin` | 启用或停用其他后台用户 |
 | `GET` | `/api/v1/admin/api-tokens` | `admin` | 列出下游 API 令牌元数据 |
 | `POST` | `/api/v1/admin/api-tokens` | `admin` | 创建下游 API 令牌 |
 | `DELETE` | `/api/v1/admin/api-tokens/{id}` | `admin` | 幂等撤销下游 API 令牌 |

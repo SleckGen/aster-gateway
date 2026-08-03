@@ -54,6 +54,12 @@ type createUserRequest struct {
 	Role identity.Role `json:"role"`
 }
 
+// updateUserStatusRequest 是管理员启用或停用后台用户的请求。
+type updateUserStatusRequest struct {
+	// Status 是用户更新后的 active 或 disabled 状态。
+	Status identity.Status `json:"status"`
+}
+
 // registerIdentityRoutes 注册登录、当前用户和管理员用户管理接口。
 func registerIdentityRoutes(
 	mux *http.ServeMux,
@@ -153,6 +159,48 @@ func registerIdentityRoutes(
 			httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
 		}
 	})
+
+	// 4. 用户成员接口只允许管理员更新固定 status 子资源。
+	mux.HandleFunc("/api/v1/admin/users/", authenticate(logger, service,
+		requireAdmin(func(w http.ResponseWriter, r *http.Request, actor identity.User) {
+			// 5. 成员路径必须恰好包含用户 ID 和 status 子资源。
+			memberPath := strings.TrimPrefix(r.URL.Path, "/api/v1/admin/users/")
+			parts := strings.Split(memberPath, "/")
+			if len(parts) != 2 || parts[0] == "" || parts[1] != "status" {
+				httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeUserNotFound, "user not found"))
+				return
+			}
+			if r.Method != http.MethodPatch {
+				w.Header().Set("Allow", http.MethodPatch)
+				httpx.WriteError(w, apierror.New(http.StatusMethodNotAllowed, apierror.CodeMethodNotAllowed, "method not allowed"))
+				return
+			}
+
+			// 6. 严格解码状态，并阻止当前管理员主动销毁自己的管理会话。
+			var request updateUserStatusRequest
+			if err := httpx.DecodeJSON(w, r, &request); err != nil {
+				httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, "invalid request body"))
+				return
+			}
+			userID := parts[0]
+			if userID == actor.ID && request.Status == identity.StatusDisabled {
+				httpx.WriteError(w, apierror.New(
+					http.StatusConflict,
+					apierror.CodeCannotDisableCurrentUser,
+					"current user cannot be disabled",
+				))
+				return
+			}
+
+			// 7. 领域服务校验枚举并返回最新公开实体，审计主体使用可信路径 ID。
+			user, err := service.SetUserStatus(r.Context(), userID, request.Status)
+			if err != nil {
+				writeIdentityError(w, logger, err)
+				return
+			}
+			setAuditSubject(r, "user", user.ID)
+			httpx.WriteJSON(w, http.StatusOK, userResponse{User: user})
+		})))
 }
 
 // authenticatedHandler 是已经解析出可信当前用户的业务处理器签名。
@@ -226,6 +274,8 @@ func writeIdentityError(w http.ResponseWriter, logger *slog.Logger, err error) {
 		httpx.WriteError(w, apierror.New(http.StatusUnauthorized, apierror.CodeInvalidCredentials, "invalid email or password"))
 	case errors.Is(err, identity.ErrEmailConflict):
 		httpx.WriteError(w, apierror.New(http.StatusConflict, apierror.CodeEmailConflict, "email already exists"))
+	case errors.Is(err, identity.ErrUserNotFound):
+		httpx.WriteError(w, apierror.New(http.StatusNotFound, apierror.CodeUserNotFound, "user not found"))
 	case errors.As(err, &validationErr):
 		httpx.WriteError(w, apierror.New(http.StatusBadRequest, apierror.CodeInvalidRequest, validationErr.Message))
 	default:

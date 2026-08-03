@@ -16,6 +16,12 @@ export type LoginResponse = {
   user: User
 }
 
+export type CreateUserInput = {
+  email: string
+  password: string
+  role: UserRole
+}
+
 export type EntityResponse<T> = {
   data: T[]
 }
@@ -44,6 +50,18 @@ export type ApiToken = {
   output_tokens_used: number
   output_tokens_reserved: number
   output_tokens_remaining: number | null
+}
+
+export type CreateApiTokenInput = {
+  user_id: string
+  name: string
+  expires_at: string | null
+  output_token_limit: number | null
+}
+
+export type CreatedApiToken = {
+  token: string
+  api_token: ApiToken
 }
 
 export type ProviderKind = 'openai' | 'anthropic' | 'gemini'

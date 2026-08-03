@@ -247,6 +247,7 @@ func TestAuditedRequestWhitelist(t *testing.T) {
 	}{
 		{http.MethodPost, "/api/v1/auth/login", audit.ActionLogin},
 		{http.MethodPost, "/api/v1/admin/users", audit.ActionUserCreate},
+		{http.MethodPatch, "/api/v1/admin/users/user-1/status", audit.ActionUserStatusUpdate},
 		{http.MethodPost, "/api/v1/admin/api-tokens", audit.ActionAPITokenCreate},
 		{http.MethodDelete, "/api/v1/admin/api-tokens/token-1", audit.ActionAPITokenRevoke},
 		{http.MethodPut, "/api/v1/admin/api-tokens/token-1/quota", audit.ActionAPITokenQuotaUpdate},

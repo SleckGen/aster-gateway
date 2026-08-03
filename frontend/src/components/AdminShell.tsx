@@ -18,13 +18,13 @@ type AdminShellProps = {
   children: ReactNode
 }
 
-export type AdminView = 'overview' | 'channels'
+export type AdminView = 'overview' | 'channels' | 'access' | 'activity'
 
 const navigation = [
   { label: '运行概览', icon: 'overview' as const, view: 'overview' as const },
   { label: '渠道管理', icon: 'channels' as const, view: 'channels' as const },
-  { label: '访问控制', icon: 'users' as const, view: null },
-  { label: '审计与用量', icon: 'activity' as const, view: null },
+  { label: '访问控制', icon: 'users' as const, view: 'access' as const },
+  { label: '审计与用量', icon: 'activity' as const, view: 'activity' as const },
 ]
 
 function initials(email: string): string {

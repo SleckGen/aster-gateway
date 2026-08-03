@@ -52,6 +52,10 @@ const (
 	CodeTokenOwnerUnavailable = "token_owner_unavailable"
 	// CodeTokenQuotaConflict 表示新额度低于令牌当前已用量与活动预留量。
 	CodeTokenQuotaConflict = "token_quota_conflict"
+	// CodeUserNotFound 表示指定的后台用户不存在。
+	CodeUserNotFound = "user_not_found"
+	// CodeCannotDisableCurrentUser 表示管理员试图停用自己的当前会话身份。
+	CodeCannotDisableCurrentUser = "cannot_disable_current_user"
 	// CodeUnauthorized 表示请求没有提供有效的后台身份。
 	CodeUnauthorized = "unauthorized"
 )

@@ -133,7 +133,16 @@ func auditedRequest(method, path string) (audit.Action, string, string, bool) {
 		return audit.ActionResponses, "", "", true
 	}
 
-	// 2. API 令牌成员路径只接受一层 ID 和可选 quota 子资源。
+	// 2. 用户成员写操作只接受固定 status 子资源。
+	if strings.HasPrefix(path, "/api/v1/admin/users/") {
+		member := strings.TrimPrefix(path, "/api/v1/admin/users/")
+		parts := strings.Split(member, "/")
+		if len(parts) == 2 && parts[0] != "" && parts[1] == "status" && method == http.MethodPatch {
+			return audit.ActionUserStatusUpdate, "user", parts[0], true
+		}
+	}
+
+	// 3. API 令牌成员路径只接受一层 ID 和可选 quota 子资源。
 	if strings.HasPrefix(path, "/api/v1/admin/api-tokens/") {
 		member := strings.TrimPrefix(path, "/api/v1/admin/api-tokens/")
 		parts := strings.Split(member, "/")
@@ -145,7 +154,7 @@ func auditedRequest(method, path string) (audit.Action, string, string, bool) {
 		}
 	}
 
-	// 3. 渠道成员写操作只接受固定子资源。
+	// 4. 渠道成员写操作只接受固定子资源。
 	if strings.HasPrefix(path, "/api/v1/admin/channels/") {
 		member := strings.TrimPrefix(path, "/api/v1/admin/channels/")
 		parts := strings.Split(member, "/")

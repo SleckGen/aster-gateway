@@ -1,6 +1,10 @@
 import { useState } from 'react'
 import { useAuth } from './auth/useAuth'
+import { useAccessControl } from './access/useAccessControl'
+import { useActivityLogs } from './activity/useActivityLogs'
 import { AdminShell, type AdminView } from './components/AdminShell'
+import { AccessControlPage } from './components/AccessControlPage'
+import { ActivityLogsPage } from './components/ActivityLogsPage'
 import { Brand } from './components/Brand'
 import { ChannelsPage } from './components/ChannelsPage'
 import { DashboardPage } from './components/DashboardPage'
@@ -96,10 +100,58 @@ function ChannelsConsole({ token, user, onLogout, onNavigate }: ConsoleViewProps
   )
 }
 
+function AccessConsole({ token, user, onLogout, onNavigate }: ConsoleViewProps) {
+  const accessControl = useAccessControl(token, onLogout)
+  return (
+    <AdminShell
+      activeView="access"
+      description="统一管理后台身份、下游 API 令牌和输出 Token 额度。"
+      onNavigate={onNavigate}
+      user={user}
+      title="访问控制"
+      overline="ASTER GATEWAY / ACCESS"
+      refreshedAt={accessControl.fetchedAt}
+      refreshing={accessControl.refreshing}
+      refreshLabel="刷新访问控制数据"
+      onRefresh={accessControl.refresh}
+      onLogout={onLogout}
+    >
+      <AccessControlPage controller={accessControl} currentUserID={user.id} />
+    </AdminShell>
+  )
+}
+
+function ActivityConsole({ token, user, onLogout, onNavigate }: ConsoleViewProps) {
+  const activityLogs = useActivityLogs(token, onLogout)
+  return (
+    <AdminShell
+      activeView="activity"
+      description="追踪模型调用用量、管理动作结果和安全审计上下文。"
+      onNavigate={onNavigate}
+      user={user}
+      title="审计与用量"
+      overline="ASTER GATEWAY / ACTIVITY"
+      refreshedAt={activityLogs.fetchedAt}
+      refreshing={activityLogs.refreshing}
+      refreshLabel="刷新审计与用量数据"
+      onRefresh={activityLogs.refresh}
+      onLogout={onLogout}
+    >
+      <ActivityLogsPage controller={activityLogs} />
+    </AdminShell>
+  )
+}
+
 function AuthenticatedConsole(props: AuthenticatedConsoleProps) {
   const [view, setView] = useState<AdminView>('overview')
   if (view === 'channels') {
     return <ChannelsConsole {...props} onNavigate={setView} />
+  }
+  if (view === 'access') {
+    return <AccessConsole {...props} onNavigate={setView} />
+  }
+  if (view === 'activity') {
+    return <ActivityConsole {...props} onNavigate={setView} />
   }
   return <OverviewConsole {...props} onNavigate={setView} />
 }

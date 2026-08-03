@@ -124,6 +124,48 @@ var migrations = []migration{
 		CREATE INDEX audit_events_token_idx ON audit_events(api_token_id, created_at DESC, id DESC)
 			WHERE api_token_id IS NOT NULL;`,
 	},
+	// 第九版迁移扩展审计动作约束，并在原子事务中保留已有事件与查询索引。
+	{
+		version: 9,
+		name:    "add_user_status_audit_action",
+		query: `CREATE TABLE audit_events_v9 (
+			id TEXT PRIMARY KEY,
+			request_id TEXT NOT NULL,
+			actor_user_id TEXT NULL,
+			api_token_id TEXT NULL,
+			action TEXT NOT NULL CHECK (action IN (
+				'auth.login', 'user.create', 'user.status.update',
+				'api_token.create', 'api_token.revoke', 'api_token.quota.update',
+				'provider_channel.create', 'provider_channel.status.update',
+				'provider_channel.credential.rotate', 'provider_channel.routing.update',
+				'model.chat_completions', 'model.responses'
+			)),
+			outcome TEXT NOT NULL CHECK (outcome IN ('success', 'denied', 'rejected', 'failure')),
+			subject_type TEXT NULL CHECK (
+				subject_type IS NULL OR subject_type IN ('user', 'api_token', 'provider_channel')
+			),
+			subject_id TEXT NULL,
+			source_ip TEXT NOT NULL,
+			http_status INTEGER NOT NULL CHECK (http_status BETWEEN 100 AND 599),
+			created_at TIMESTAMP NOT NULL
+		);
+		INSERT INTO audit_events_v9 (
+			id, request_id, actor_user_id, api_token_id, action, outcome,
+			subject_type, subject_id, source_ip, http_status, created_at
+		)
+		SELECT
+			id, request_id, actor_user_id, api_token_id, action, outcome,
+			subject_type, subject_id, source_ip, http_status, created_at
+		FROM audit_events;
+		DROP TABLE audit_events;
+		ALTER TABLE audit_events_v9 RENAME TO audit_events;
+		CREATE INDEX audit_events_created_idx ON audit_events(created_at DESC, id DESC);
+		CREATE INDEX audit_events_action_idx ON audit_events(action, created_at DESC, id DESC);
+		CREATE INDEX audit_events_actor_idx ON audit_events(actor_user_id, created_at DESC, id DESC)
+			WHERE actor_user_id IS NOT NULL;
+		CREATE INDEX audit_events_token_idx ON audit_events(api_token_id, created_at DESC, id DESC)
+			WHERE api_token_id IS NOT NULL;`,
+	},
 }
 
 const (

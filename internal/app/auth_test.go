@@ -407,6 +407,87 @@ func TestAdminUserManagementAndRBAC(t *testing.T) {
 	}
 }
 
+// TestAdminUserStatusManagement 验证用户启停接口的权限、自我保护、错误契约和审计关联。
+func TestAdminUserStatusManagement(t *testing.T) {
+	// Arrange：准备管理员与操作员的有效 JWT，以及固定状态成员路径。
+	fixture := newAuthFixture(t)
+	adminToken := performLogin(t, fixture.handler, "admin@example.com", "administrator-password").AccessToken
+	operatorToken := performLogin(t, fixture.handler, "operator@example.com", "operator-password").AccessToken
+	statusPath := "/api/v1/admin/users/" + fixture.operator.ID + "/status"
+
+	// Assert：普通操作员不能管理用户状态。
+	forbidden := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"disabled"}`, operatorToken)
+	if forbidden.Code != http.StatusForbidden || !strings.Contains(forbidden.Body.String(), `"code":"forbidden"`) {
+		t.Fatalf("operator status response = %d %s", forbidden.Code, forbidden.Body.String())
+	}
+
+	// Assert：当前管理员不能停用自己的会话身份。
+	selfPath := "/api/v1/admin/users/" + fixture.admin.ID + "/status"
+	selfDisabled := request(fixture.handler, http.MethodPatch, selfPath, `{"status":"disabled"}`, adminToken)
+	if selfDisabled.Code != http.StatusConflict ||
+		!strings.Contains(selfDisabled.Body.String(), `"code":"cannot_disable_current_user"`) {
+		t.Fatalf("self disable response = %d %s", selfDisabled.Code, selfDisabled.Body.String())
+	}
+
+	// Assert：非法状态、未知字段、错误方法、未知路径和缺失用户使用稳定错误。
+	invalidStatus := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"pending"}`, adminToken)
+	if invalidStatus.Code != http.StatusBadRequest || !strings.Contains(invalidStatus.Body.String(), `"code":"invalid_request"`) {
+		t.Fatalf("invalid status response = %d %s", invalidStatus.Code, invalidStatus.Body.String())
+	}
+	unknownField := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"active","extra":true}`, adminToken)
+	if unknownField.Code != http.StatusBadRequest {
+		t.Fatalf("unknown field response = %d %s", unknownField.Code, unknownField.Body.String())
+	}
+	wrongMethod := request(fixture.handler, http.MethodPut, statusPath, `{"status":"disabled"}`, adminToken)
+	if wrongMethod.Code != http.StatusMethodNotAllowed || wrongMethod.Header().Get("Allow") != http.MethodPatch {
+		t.Fatalf("wrong method response = %d, allow %q", wrongMethod.Code, wrongMethod.Header().Get("Allow"))
+	}
+	unknownPath := request(fixture.handler, http.MethodPatch, "/api/v1/admin/users/"+fixture.operator.ID+"/role", `{"status":"disabled"}`, adminToken)
+	if unknownPath.Code != http.StatusNotFound || !strings.Contains(unknownPath.Body.String(), `"code":"user_not_found"`) {
+		t.Fatalf("unknown path response = %d %s", unknownPath.Code, unknownPath.Body.String())
+	}
+	missingUser := request(fixture.handler, http.MethodPatch, "/api/v1/admin/users/missing/status", `{"status":"disabled"}`, adminToken)
+	if missingUser.Code != http.StatusNotFound || !strings.Contains(missingUser.Body.String(), `"code":"user_not_found"`) {
+		t.Fatalf("missing user response = %d %s", missingUser.Code, missingUser.Body.String())
+	}
+
+	// Act：管理员停用操作员并读取最新公开实体。
+	disabled := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"disabled"}`, adminToken)
+	var disabledResponse userResponse
+	if disabled.Code != http.StatusOK || json.NewDecoder(disabled.Body).Decode(&disabledResponse) != nil ||
+		disabledResponse.User.ID != fixture.operator.ID || disabledResponse.User.Status != identity.StatusDisabled ||
+		disabledResponse.User.PasswordHash != "" {
+		t.Fatalf("disable response = %d %s", disabled.Code, disabled.Body.String())
+	}
+
+	// Assert：停用立即使操作员已有 JWT 失效，并形成关联用户主体的审计事件。
+	staleToken := request(fixture.handler, http.MethodGet, "/api/v1/auth/me", "", operatorToken)
+	if staleToken.Code != http.StatusUnauthorized {
+		t.Fatalf("disabled operator token response = %d %s", staleToken.Code, staleToken.Body.String())
+	}
+	auditQuery := request(
+		fixture.handler,
+		http.MethodGet,
+		"/api/v1/admin/audit-events?action=user.status.update&outcome=success&limit=10",
+		"",
+		adminToken,
+	)
+	var auditResponse auditEventsResponse
+	if auditQuery.Code != http.StatusOK || json.NewDecoder(auditQuery.Body).Decode(&auditResponse) != nil ||
+		len(auditResponse.Data) != 1 || auditResponse.Data[0].SubjectType != "user" ||
+		auditResponse.Data[0].SubjectID != fixture.operator.ID {
+		t.Fatalf("status audit response = %d %+v", auditQuery.Code, auditResponse.Data)
+	}
+
+	// Act / Assert：管理员可以重新启用该用户。
+	active := request(fixture.handler, http.MethodPatch, statusPath, `{"status":"active"}`, adminToken)
+	var activeResponse userResponse
+	if active.Code != http.StatusOK || json.NewDecoder(active.Body).Decode(&activeResponse) != nil ||
+		activeResponse.User.Status != identity.StatusActive {
+		t.Fatalf("enable response = %d %s", active.Code, active.Body.String())
+	}
+}
+
 // TestDisabledUserTokenStopsWorking 验证用户禁用后已经签发的 JWT 立即失效。
 func TestDisabledUserTokenStopsWorking(t *testing.T) {
 	// Arrange：为启用操作员签发 JWT，然后禁用该用户。
